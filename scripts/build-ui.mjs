@@ -308,7 +308,7 @@ function patchJavaScript(name, source) {
       if (name.startsWith('index-') && node.name.text === 'sw') {
         const returned = node.body.statements.find(statement => ts.isReturnStatement(statement));
         const children = returned.expression.arguments[1].properties.find(property => property.name?.getText(parsed) === 'children').initializer;
-        insert(children.end - 1, ',v.jsxs("div",{className:"fiscus-summary-daily",children:[v.jsx("div",{children:v.jsx("p",{children:window.FiscusUI.translate("日均支出")})}),v.jsxs("p",{className:"fiscus-summary-amount",children:["¥",(c/Math.max(1,new Date().getDate())).toFixed(2)]})]})');
+        insert(children.end - 1, ',v.jsxs("div",{className:"fiscus-summary-daily",children:[v.jsxs("div",{children:[v.jsxs("svg",{viewBox:"0 0 24 24",fill:"none",stroke:"currentColor",strokeWidth:2,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true,children:[v.jsx("rect",{width:18,height:18,x:3,y:4,rx:2}),v.jsx("path",{d:"M16 2v4M8 2v4M3 10h18M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01M16 18h.01"})]}),v.jsx("p",{children:window.FiscusUI.translate("日均支出")})]}),v.jsxs("p",{className:"fiscus-summary-amount",children:["¥",(c/Math.max(1,new Date().getDate())).toFixed(2)]})]})');
       }
       if (name.startsWith('index-') && node.name.text === 'By') {
         insert(node.body.getStart(parsed) + 1, 'const [fiscusMonth,setFiscusMonth]=T.useState(()=>FiscusLedger.loadFilters(c).month);');

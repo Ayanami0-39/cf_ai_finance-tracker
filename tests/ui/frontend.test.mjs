@@ -1003,13 +1003,25 @@ test('mobile records filters collapse and summaries remain compact', async t => 
   });
   assert.ok(summary.height < 135);
   assert.equal(new Set(summary.children.slice(1)).size, 3);
+  const checkCard = async (selector, balanceIndex) => {
+    const rows = await mobile.locator(selector).locator(':scope > div').evaluateAll(elements => elements.map(element => {
+      const label = element.querySelector(':scope > div');
+      const amount = element.querySelector(':scope > p');
+      return { labelTop: label.getBoundingClientRect().top, amountTop: amount.getBoundingClientRect().top,
+        icon: !!label.querySelector('svg') && getComputedStyle(label.querySelector('svg')).display !== 'none' };
+    }));
+    assert.ok(rows.every(row => row.icon));
+    const metrics = rows.filter((_, index) => index !== balanceIndex);
+    assert.ok(metrics.every(row => Math.abs(row.labelTop - metrics[0].labelTop) < 1 && Math.abs(row.amountTop - metrics[0].amountTop) < 1), JSON.stringify(rows));
+  };
+  await checkCard('.fiscus-summary', 0);
   const nav = await page.locator('.fiscus-app nav').filter({visible:true}).boundingBox();
   assert.ok(nav.height >= 50 && nav.height <= 52);
   const buttons = await page.locator('.fiscus-app nav').filter({visible:true}).locator('button').evaluateAll(elements => elements.map(element=>element.getBoundingClientRect().height));
   assert.ok(buttons.every(height=>Math.abs(height/nav.height-0.8)<0.05));
   await page.getByRole('button',{name:'Insights',exact:true}).click();
   const insight = mobile.locator('.fiscus-insight-totals');
-  if (await insight.count()) assert.ok((await insight.boundingBox()).height < 145);
+  if (await insight.count()) { assert.ok((await insight.boundingBox()).height < 145); await checkCard('.fiscus-insight-totals', 2); }
   assert.deepEqual(page.startupErrors,[]);
 });
 

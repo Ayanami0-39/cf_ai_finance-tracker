@@ -727,17 +727,23 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
 
 /* Keep both mobile balance cards visually identical. */
 @media (max-width: 767px) {
-  .fiscus-app :is(.fiscus-summary, .fiscus-insight-totals) > div svg { display: none; }
+  .fiscus-app :is(.fiscus-summary, .fiscus-insight-totals) > div > div > svg { display: block; width: 14px; height: 14px; margin: 0; flex-shrink: 0; }
   .fiscus-app :is(.fiscus-summary, .fiscus-insight-totals) > div > div {
     display: flex;
     align-items: center;
-    gap: 0;
+    gap: 4px;
+    justify-content: center;
+    min-height: 16px;
   }
   .fiscus-app :is(.fiscus-summary, .fiscus-insight-totals) > div > div > :is(p, span) {
     font-size: 12px;
     line-height: 16px;
     font-weight: 400;
     opacity: .8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
   .fiscus-app .fiscus-summary > div:not(:first-child),
   .fiscus-app .fiscus-insight-totals > div:not(:nth-child(3)) {
