@@ -86,6 +86,9 @@ export async function sqliteDatabase(t) {
     await db.schema(readFileSync(new URL('../../migrations/' + name, import.meta.url), 'utf8'));
   }
   await db.schema(readFileSync(new URL('../../migrations/20261008_d1_app_storage.sql', import.meta.url), 'utf8'));
+  await db.schema(readFileSync(new URL('../../migrations/20261130_chat_sync_and_retry.sql', import.meta.url), 'utf8'));
+  await db.schema(readFileSync(new URL('../../migrations/20261130_monthly_snapshots.sql', import.meta.url), 'utf8'));
+  await db.schema(readFileSync(new URL('../../migrations/20261130_versioned_views.sql', import.meta.url), 'utf8'));
   return db;
 }
 
@@ -99,7 +102,8 @@ export function legacyContext(id, source = new Map()) {
         return new Map([...source].sort(([a], [b]) => a.localeCompare(b))
           .filter(([key]) => !startAfter || key > startAfter).slice(0, limit));
       },
-      async setAlarm() { /* Operational alarm only; legacy keys stay immutable. */ },
+      async getAlarm() { return this.alarmTime ?? null; },
+      async setAlarm(at) { this.alarmTime = Number(at); },
       async get(key) { return structuredClone(source.get(key)); },
       async put() { throw new Error('Legacy storage must never be changed'); },
       async delete() { throw new Error('Legacy storage must never be deleted'); },

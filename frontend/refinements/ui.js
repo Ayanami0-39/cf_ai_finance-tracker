@@ -33,14 +33,24 @@
   let confirmationRow = null;
   const generatedDialogLabels = new WeakSet();
   let previousFocus = null;
+  const rowMeasurements = new WeakMap();
+  const amountMeasurements = new WeakMap();
   function fitAmounts() {
+    const inViewport = element => {
+      const rect = element.getBoundingClientRect();
+      return rect.width && rect.bottom >= 0 && rect.top <= innerHeight;
+    };
     for (const row of document.querySelectorAll('.fiscus-category-row')) {
       const label = row.querySelector('span.flex-1');
       row.classList.toggle('fiscus-category-long', (label?.textContent.length || 0) > 28);
     }
     for (const row of document.querySelectorAll('.fiscus-entry-row')) {
       const amount = row.querySelector('.fiscus-entry-amount');
-      if (!amount || !row.getBoundingClientRect().width) continue;
+      if (!amount || !inViewport(row)) continue;
+      const key = row.clientWidth + '|' + amount.textContent;
+      if (rowMeasurements.get(row) === key) continue;
+      rowMeasurements.set(row, key);
+      amountMeasurements.delete(amount);
       amount.style.removeProperty('font-size');
       amount.style.removeProperty('white-space');
       amount.style.removeProperty('overflow-wrap');
@@ -51,7 +61,9 @@
       row.style.setProperty('--fiscus-amount-width', `${Math.max(78, needed)}px`);
     }
     for (const element of document.querySelectorAll('.fiscus-summary-amount,.fiscus-stat-amount,.fiscus-entry-amount,.fiscus-entry-meta,.fiscus-category-row .tabular-nums')) {
-      if (!element.getBoundingClientRect().width) continue;
+      if (!inViewport(element)) continue;
+      const key = element.clientWidth + '|' + element.textContent;
+      if (amountMeasurements.get(element) === key) continue;
       element.style.removeProperty('font-size');
       element.style.removeProperty('white-space');
       element.style.removeProperty('overflow-wrap');
@@ -70,9 +82,10 @@
           element.style.setProperty('overflow-wrap', 'anywhere', 'important');
         }
       }
+      amountMeasurements.set(element, element.clientWidth + '|' + element.textContent);
     }
     for (const row of document.querySelectorAll('.fiscus-entry-row')) {
-      if (!row.getBoundingClientRect().width) continue;
+      if (!inViewport(row)) continue;
       const style = getComputedStyle(row);
       const contentHeight = Math.max(...[...row.children].map(child => child.getBoundingClientRect().height));
       const naturalHeight = contentHeight + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
@@ -183,8 +196,9 @@
     for (const form of document.querySelectorAll('.fiscus-composer form')) {
       const voice = form.querySelector('button[type="button"]');
       const send = form.querySelector('button[type="submit"]');
-      if (voice) voice.setAttribute('aria-label', getLanguage() === 'en' ? 'Start voice entry' : '开始语音记账');
-      if (send) send.setAttribute('aria-label', getLanguage() === 'en' ? 'Send message' : '发送消息');
+      for (const [button, label] of [[voice, getLanguage() === 'en' ? 'Start voice entry' : '开始语音记账'], [send, getLanguage() === 'en' ? 'Send message' : '发送消息']]) {
+        if (button && button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
+      }
     }
   }
   function scheduleLocalization() {
@@ -241,6 +255,11 @@
   document.addEventListener('focusout', () => requestAnimationFrame(updateViewport));
   updateViewport();
   root.lang = getLanguage() === 'en' ? 'en' : 'zh-CN';
+  let amountFrame;
+  document.addEventListener('scroll', () => {
+    if (amountFrame) return;
+    amountFrame = requestAnimationFrame(() => { amountFrame = 0; fitAmounts(); });
+  }, { capture: true, passive: true });
   new MutationObserver(scheduleLocalization).observe(root, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label'] });
   document.addEventListener('DOMContentLoaded', scheduleLocalization, { once: true });
   scheduleLocalization();

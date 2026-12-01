@@ -31,13 +31,14 @@ async function setup(t) {
   env.USER_REGISTRY = namespace(UserRegistry, 'registry');
   env.FINANCE_MEMORY = namespace(FinanceMemory, 'finance');
   const token = await deriveToken(env.AUTH_PASSWORD);
+  const backgroundTasks = [];
   async function call(path, method = 'GET', body, headers = { Authorization: 'Bearer ' + token }) {
     return app.fetch(new Request('https://test.invalid' + path, {
       method, headers: { 'Content-Type': 'application/json', ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    }), env, { waitUntil() {} });
+    }), env, { waitUntil(task) { backgroundTasks.push(task); } });
   }
-  return { db, env, call, contexts };
+  return { db, env, call, contexts, backgroundTasks };
 }
 
 test('admin migration requires its own secret and does not expose private records', async (t) => {
@@ -176,7 +177,9 @@ async function manualSession(t, username = 'manual') {
   const { createSession } = await loadWorker('worker/recovered/live-backend.mjs');
   const session = await createSession(fixture.db, username, username);
   const token = await deriveToken(fixture.env.AUTH_PASSWORD);
-  return { ...fixture, registry, request: (path, method = 'GET', body) => fixture.call(path, method, body, { Authorization: 'Bearer ' + token, Cookie: 'account_session=' + session.token }) };
+  return { ...fixture, registry, request: (path, method = 'GET', body, headers = {}) => fixture.call(path, method, body, {
+    Authorization: 'Bearer ' + token, Cookie: 'account_session=' + session.token, ...headers,
+  }) };
 }
 const manualBody = { userId: 'user_manual', amount: 123.45, merchant: 'Salary', description: 'October payment', category: 'Income', type: 'income', date: '2026-08-31', idempotencyKey: 'manual-mutation-001' };
 
@@ -221,26 +224,32 @@ test('a family viewer cannot create manual entries, while a contributor can', as
   assert.equal((await request('/api/expenses', 'POST', body)).status, 200);
 });
 
-test('the deployed report and chat routes use the DeepSeek adapter while retaining scoped D1 data', async t => {
+test('the deployed report and chat routes use OpenRouter while retaining scoped D1 data', async t => {
   const { env, db, request } = await manualSession(t);
   assert.equal((await request('/api/expenses', 'POST', manualBody)).status, 200);
-  env['DEEPSEEK-API-KEY'] = 'synthetic-integration-key';
-  env.AI_PROVIDER = 'deepseek';
+  env.OPENROUTER_API_KEY = 'synthetic-integration-key';
+  env.AI_PROVIDER = 'openrouter';
   t.mock.method(console, 'info', () => {});
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(url, 'https://api.deepseek.com/chat/completions');
+    assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(options.headers.Authorization, 'Bearer synthetic-integration-key');
     const body = JSON.parse(options.body); calls.push(body);
-    assert.equal(body.model, 'deepseek-flash');
+    assert.equal(body.model, 'deepseek/deepseek-v4-flash-0731');
     const system = body.messages[0].content;
-    const content = system.includes('classify user intent') ? '{"intent":"ADD_EXPENSE","confidence":1}' : system.includes('transaction-parsing engine') ? '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}' : 'Synthetic monthly analysis';
+    if (system.includes('transaction-parsing engine')) {
+      assert.equal(body.response_format.type, 'json_schema');
+      assert.deepEqual(body.response_format.json_schema.schema.required, ['type', 'amount', 'merchant', 'category', 'date']);
+    } else {
+      assert.equal(body.response_format, undefined);
+    }
+    const content = system.includes('classify user intent') ? '{"intent":"ADD_EXPENSE","confidence":1}' : system.includes('transaction-parsing engine') ? '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining","date":null}' : 'Synthetic monthly analysis';
     return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
   });
   const report = await (await request('/api/report', 'POST', { userId: 'user_manual', month: '2026-08' })).json();
   assert.equal(report.report, 'Synthetic monthly analysis');
   assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM expenses').first()).count, 1, 'analysis never modifies records');
-  const chat = await (await request('/api/voice-command', 'POST', { userId: 'user_manual', input: '今天买咖啡花了25元', idempotencyKey: 'synthetic-chat-key-001' })).json();
+  const chat = await (await request('/api/voice-command', 'POST', { userId: 'user_manual', input: '今天买咖啡花了25元', commandId: 'synthetic-chat-key-001' })).json();
   assert.equal(chat.success, true);
   assert.equal(chat.data.expense.amount, 25);
   assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM expenses').first()).count, 2);
@@ -254,6 +263,7 @@ test('monthly, weekly and chat analysis use DeepSeek while chat entry remains on
   const { env, db, request } = await manualSession(t);
   assert.equal((await request('/api/expenses', 'POST', manualBody)).status, 200);
   env['DEEPSEEK-API-KEY'] = 'synthetic-analysis-key';
+  env.AI_PROVIDER = 'cloudflare';
   let workerCalls = 0, deepseekCalls = 0;
   env.AI = { async run(model, options) {
     workerCalls++;
@@ -276,7 +286,12 @@ test('monthly, weekly and chat analysis use DeepSeek while chat entry remains on
   assert.equal(month.report, 'Synthetic summary and suggestion');
   const week = await (await request('/api/report/weekly-insights', 'POST', { userId: 'user_manual', weekStart: '2026-08-31' })).json();
   assert.equal(week.report, 'Synthetic summary and suggestion');
-  const answer = await (await request('/api/voice-command', 'POST', { userId: 'user_manual', input: '这个月花了多少钱' })).json();
+  const exact = await (await request('/api/voice-command', 'POST', {
+    userId: 'user_manual', input: '这个月收入多少', referenceDate: '2026-08-31'
+  })).json();
+  assert.match(exact.message, /123\.45.*1 笔/);
+  assert.equal(deepseekCalls, 2);
+  const answer = await (await request('/api/voice-command', 'POST', { userId: 'user_manual', input: '分析一下我的消费趋势' })).json();
   assert.equal(answer.message, 'Synthetic summary and suggestion');
   assert.equal(deepseekCalls, 3);
   assert.equal(workerCalls, 0, 'clear queries skip intent classification');
@@ -354,9 +369,9 @@ test('legacy resend and an uncertain interrupted command cannot create or repeat
 
 test('fast routing recognizes clear entries and queries but keeps destructive or hypothetical messages safe', async () => {
   const {detectFastIntent}=await loadWorker('worker/recovered/live-backend.mjs');
-  for(const input of ['今天买咖啡花了25元','Coffee 25','午饭30'])assert.equal(detectFastIntent(input),'ADD_EXPENSE');
+  for(const input of ['今天买咖啡花了25元','Coffee 25','午饭30','25元咖啡','昨天外卖：￥30'])assert.equal(detectFastIntent(input),'ADD_EXPENSE');
   for(const input of ['这个月花了多少钱','建议我如何减少支出','Should I delete this expense?'])assert.equal(detectFastIntent(input),'QUERY');
-  for(const input of ['删除咖啡记录','每月房租2000','I will buy a watch for 200','October 2026'])assert.equal(detectFastIntent(input),null);
+  for(const input of ['删除咖啡记录','每月房租2000','每月25元咖啡','撤销25元咖啡','如果25元咖啡','I will buy a watch for 200','October 2026'])assert.equal(detectFastIntent(input),null);
 });
 
 test('resending a linked legacy entry returns its saved record without another AI call or financial write', async t => {
@@ -471,4 +486,458 @@ test('ambiguous messages receive useful clarification without writing financial 
   assert.match(result.message,/项目和金额/);
   assert.doesNotMatch(result.message,/我没太理解/);
   assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM expenses').first()).count,0);
+});
+
+test('two independent chat entries reach DeepSeek before either reply and share a stable prompt prefix', { timeout: 6000 }, async t => {
+  const { env, request } = await manualSession(t);
+  env['DEEPSEEK-API-KEY'] = 'synthetic-concurrent-key';
+  const prompts = [];
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const prompt = JSON.parse(options.body).messages.at(-1).content;
+    prompts.push(prompt);
+    if (prompts.length === 2) release();
+    await ready;
+    const coffee = prompt.endsWith(JSON.stringify('25元咖啡'));
+    const content = JSON.stringify({ type: 'expense', amount: coffee ? 25 : 30, merchant: coffee ? '咖啡' : '午餐', category: 'Food & Dining', date: null });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] });
+  });
+  const items = ['25元咖啡', '外卖：30元'];
+  const responses = await Promise.all(items.map((input, index) => request('/api/voice-command', 'POST', {
+    userId: 'user_manual', input, idempotencyKey: 'parallel-entry-' + index,
+    referenceDate: index ? '2026-11-22' : '2026-11-21'
+  })));
+  assert.deepEqual(await Promise.all(responses.map(async response => (await response.json()).data.expense.amount)), [25, 30]);
+  assert.equal(prompts.length, 2);
+  for (const item of items) assert.ok(prompts.some(prompt => prompt.endsWith('USER SAID: ' + JSON.stringify(item))));
+  const prefix = prompt => prompt.slice(0, prompt.lastIndexOf("TODAY'S DATE:"));
+  assert.equal(prefix(prompts[0]), prefix(prompts[1]));
+  assert.ok(prefix(prompts[0]).length < 1800);
+});
+
+test('command authorization is scope-bound and refreshes after thirty minutes', async t => {
+  const { db, request, backgroundTasks } = await manualSession(t);
+  const started = Date.now();
+  let now = started;
+  t.mock.method(Date, 'now', () => now);
+  const command = { userId: 'user_manual', input: '帮助', commandId: 'cached-access-0001' };
+  const send = body => request('/api/voice-command', 'POST', body);
+  assert.equal((await send(command)).status, 200);
+  assert.equal((await send({ ...command, userId: 'user_other' })).status, 403);
+  await db.prepare('UPDATE account_sessions SET revoked=1 WHERE username=?').bind('manual').run();
+  now = started + 30 * 60 * 1000 - 1;
+  assert.equal((await send(command)).status, 200, 'the existing grant is cached');
+  now += 1;
+  assert.equal((await send(command)).status, 200, 'the request triggering refresh uses the cached grant');
+  assert.equal(backgroundTasks.length, 1);
+  await Promise.all(backgroundTasks);
+  assert.equal((await send(command)).status, 401, 'refresh evicts the revoked grant');
+});
+
+test('a cold family command reads the role directly from D1 and blocks viewers before parsing', async t => {
+  const { env, db, registry, request } = await manualSession(t);
+  await registry.register('owner', 'password');
+  const { family } = await registry.createFamily('owner');
+  await registry.joinFamily('manual', family.code);
+  await registry.setMemberRole('owner', 'manual', 'viewer');
+  for (const method of ['getProfile', 'listFamilyMembers', 'getMemberRole']) {
+    t.mock.method(registry, method, () => assert.fail('Chat authorization should use the D1 lookup'));
+  }
+  let modelCalls = 0;
+  env.AI = { async run() { modelCalls++; } };
+  const response = await request('/api/voice-command', 'POST', {
+    userId: family.scopeId, input: '25元咖啡', commandId: 'viewer-command-0001'
+  });
+  assert.equal(response.status, 403);
+  assert.equal(modelCalls, 0);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM expenses').first()).n, 0);
+});
+
+test('preview does not wait for the durable receipt and the final result does not wait for audit', { timeout: 6000 }, async t => {
+  const { env, db, contexts, request } = await manualSession(t);
+  const id = env.FINANCE_MEMORY.idFromName('user_manual');
+  env.FINANCE_MEMORY.get(id);
+  const deferred = [];
+  contexts.get(id.toString()).waitUntil = task => deferred.push(task);
+
+  let releaseReceipt, releaseAudit;
+  const receiptGate = new Promise(resolve => { releaseReceipt = resolve; });
+  const auditGate = new Promise(resolve => { releaseAudit = resolve; });
+  t.after(() => { releaseReceipt(); releaseAudit(); });
+  const prepare = db.prepare.bind(db);
+  t.mock.method(db, 'prepare', sql => {
+    const stmt = prepare(sql);
+    if (!sql.startsWith('INSERT INTO app_scope_metadata (scope, key, value_json)') && !sql.startsWith('INSERT INTO audit_log')) return stmt;
+    return { ...stmt, bind(...params) {
+      const bound = stmt.bind(...params);
+      const gate = sql.startsWith('INSERT INTO audit_log') ? auditGate
+        : JSON.parse(params[2]).state === 'running' ? receiptGate : null;
+      return gate ? { ...bound, async run() { await gate; return bound.run(); } } : bound;
+    } };
+  });
+  env.AI = { async run() {
+    return { response: '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}' };
+  } };
+  const commandId = 'async-receipt-0001';
+  const input = '25元咖啡';
+  const response = await request('/api/voice-command', 'POST', {
+    userId: 'user_manual', input, commandId,
+    chatMessage: { id: commandId, role: 'user', content: input, clientMutationId: commandId, requestId: commandId, attemptNo: 1 },
+  }, { Accept: 'application/x-ndjson' });
+  assert.equal(response.status, 200);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function nextEvent() {
+    while (!buffer.includes('\n')) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      buffer += value;
+    }
+    const newline = buffer.indexOf('\n');
+    const event = JSON.parse(buffer.slice(0, newline));
+    buffer = buffer.slice(newline + 1);
+    return event;
+  }
+  assert.equal((await nextEvent()).type, 'prepared');
+  const preview = await nextEvent();
+  assert.equal(preview.type, 'parsed');
+  assert.equal(preview.preview.amount, 25);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM expenses').first()).n, 0);
+  releaseReceipt();
+  const final = await nextEvent();
+  assert.equal(final.type, 'result');
+  assert.equal(final.result.data.expense.amount, 25);
+  assert.equal(final.result.replySaved, true);
+  assert.ok(await db.prepare('SELECT id FROM app_chat_messages WHERE scope=? AND id=?').bind('user_manual','reply:'+commandId).first());
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM audit_log').first()).n, 0);
+  assert.equal(deferred.length, 1);
+  releaseAudit();
+  await Promise.all(deferred);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM audit_log').first()).n, 1);
+});
+
+test('authenticated bootstrap warms personal and family command grants for the same session', async t => {
+  const { db, env, registry, request } = await manualSession(t);
+  await registry.register('warmupowner', 'password');
+  const { family } = await registry.createFamily('warmupowner');
+  await registry.joinFamily('manual', family.code);
+  await registry.setMemberRole('warmupowner', 'manual', 'viewer');
+  assert.equal((await request('/api/bootstrap')).status, 200);
+
+  const prepare = db.prepare.bind(db);
+  let authorizationReads = 0;
+  t.mock.method(db, 'prepare', sql => {
+    if (sql.includes('FROM account_sessions s')) authorizationReads++;
+    return prepare(sql);
+  });
+  let modelCalls = 0;
+  env.AI = { async run() {
+    modelCalls++;
+    return { response: '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}' };
+  } };
+  const command = { userId: 'user_manual', input: '25元咖啡', commandId: 'bootstrap-warmup-01' };
+  assert.equal((await request('/api/voice-command', 'POST', command)).status, 200);
+  assert.equal((await request('/api/voice-command', 'POST', { ...command, userId: family.scopeId })).status, 403);
+  assert.equal(authorizationReads, 0);
+  assert.equal(modelCalls, 1);
+  assert.equal((await request('/api/voice-command', 'POST', { ...command, userId: 'user_warmupowner' })).status, 403);
+  assert.equal(authorizationReads, 1);
+});
+
+test('chat agent books multiple items in one call, handles references and completes a draft', async t => {
+  const {env, request} = await manualSession(t);
+  env.CHAT_AGENT_MODE = 'manual';
+  const modelCalls = [];
+  let releaseSlow;
+  const slow = new Promise(resolve => { releaseSlow = resolve; });
+  let startSlow;
+  const started = new Promise(resolve => { startSlow = resolve; });
+  const transaction = {type:'expense', merchant:'晚饭', category:'Food & Dining', date:null, amount:68};
+  env.AI = {async run(_model, options) {
+    assert.equal(options.financeTask, undefined); // The adapter strips its internal task tag.
+    const {input, pending} = JSON.parse(options.messages.at(-1).content);
+    modelCalls.push(input);
+    if (pending) {
+      assert.equal(pending.merchant, '午饭');
+      const output = input === '取消' ? {action:'cancel_draft'}
+        : input === '53' ? {action:'complete_draft', amount:51}
+        : input === '52.50' ? {action:'complete_draft', amount:52.5}
+        : {action:'complete_draft', amount:52};
+      return {response:JSON.stringify(output)};
+    }
+    if (input === '咖啡19') {
+      startSlow();
+      await slow;
+      return {response:JSON.stringify({action:'record', entries:[{...transaction, merchant:'咖啡', amount:19}]})};
+    }
+    if (input === '果汁26') return {response:JSON.stringify({
+      action:'record', entries:[{...transaction, merchant:'果汁', amount:26}]
+    })};
+    const reply = input === '晚饭68打车24'
+      ? {action:'record', entries:[transaction, {...transaction, merchant:'打车', category:'Transportation', amount:24}]}
+      : input === '记个午饭'
+        ? {action:'clarify', draft:{...transaction, merchant:'午饭'}}
+        : {action:'edit_latest', amount:86, merchant:input.includes('晚饭') ? '晚饭' : null};
+    return {response:JSON.stringify(reply)};
+  }};
+  let sequence = 0;
+  async function send(input, original) {
+    const id = 'agent-test-command-' + (++sequence);
+    const body = original ?? {userId:'user_manual', input, commandId:id, chatMessage:{
+      id, clientMutationId:id, requestId:'agent-test-attempt-' + sequence, attemptNo:1, role:'user', content:input, timestamp:Date.UTC(2026, 10, 29) + sequence
+    }};
+    const response = await request('/api/voice-command','POST',body);
+    assert.equal(response.status,200);
+    return {body, result:await response.json()};
+  }
+  const multiple = await send('晚饭68打车24');
+  assert.deepEqual(multiple.result.data.expenses.map(entry => entry.amount), [68,24]);
+  assert.equal((await send('', multiple.body)).result.data.expenses.length, 2);
+  assert.equal(modelCalls.length, 1);
+  assert.match((await send('刚才那笔改成86')).result.message, /晚饭.*打车/);
+  assert.equal((await send('上一笔晚饭改成86')).result.data.expense.id, multiple.result.data.expenses[0].id);
+  assert.match((await send('记个午饭')).result.message, /金额/);
+  for (const invalid of ['不知道', '-52', '0', '52.123', '53']) {
+    const reply = (await send(invalid)).result;
+    assert.match(reply.message, /有效金额/);
+    assert.equal(reply.data, undefined);
+  }
+  assert.equal((await send('52.50')).result.data.expense.merchant, '午饭');
+  assert.equal(modelCalls.length, 10);
+  assert.match((await send('记个午饭')).result.message, /金额/);
+  assert.match((await send('取消')).result.message, /已取消/);
+  const entries = (await (await request('/api/expenses/user_manual')).json()).expenses;
+  assert.deepEqual(entries.map(entry => entry.amount).sort((a,b) => a-b), [24,52.5,86]);
+
+  const slowRecord = send('咖啡19');
+  await started;
+  try {
+    const fastRecord = await send('果汁26');
+    assert.equal(fastRecord.result.data.expense.amount, 26);
+    const correction = await send('刚才那笔改成86');
+    assert.equal(correction.result.data.expense.id, fastRecord.result.data.expense.id);
+  } finally {
+    releaseSlow();
+  }
+  assert.equal((await slowRecord).result.data.expense.amount, 19);
+
+  env.CHAT_AGENT_MODE = 'legacy';
+  const beforeReplay = modelCalls.length;
+  assert.equal((await send('', multiple.body)).result.data.expenses.length, 2);
+  assert.equal(modelCalls.length, beforeReplay);
+});
+
+test('chat cursor keeps equal timestamps and the sync probe only returns a version', async t => {
+  const {db, request} = await manualSession(t);
+  for (const id of ['same-time-a', 'same-time-b', 'same-time-c']) {
+    await db.prepare('INSERT INTO app_chat_messages(scope,id,timestamp,record_json) VALUES(?,?,?,?)')
+      .bind('user_manual', id, 10, JSON.stringify({id, role:'user', content:id, timestamp:10})).run();
+  }
+  const boot = await (await request('/api/bootstrap?limit=2')).json();
+  assert.deepEqual(boot.chat.messages.map(message => message.id), ['same-time-b','same-time-c']);
+  assert.equal(boot.chat.hasMore, true);
+  const older = await (await request('/api/chat/user_manual?limit=2&before=10&beforeId=same-time-b')).json();
+  assert.deepEqual(older.messages.map(message => message.id), ['same-time-a']);
+  assert.equal(older.hasMore, false);
+  const probe = async () => (await request('/api/sync-version?scope=user_manual')).json();
+  const first = await probe();
+  assert.deepEqual(Object.keys(first).sort(), ['auditVersion','chatVersion','expenseVersion','success','version']);
+  assert.equal((await probe()).version, first.version);
+  await db.prepare("UPDATE app_chat_messages SET record_json=json_set(record_json, '$.content', ?) WHERE scope=? AND id=?")
+    .bind('changed older message', 'user_manual', 'same-time-a').run();
+  const edited = await probe();
+  assert.notEqual(edited.version, first.version, 'editing an older chat row changes the sync version');
+  await db.prepare('DELETE FROM app_chat_messages WHERE scope=? AND id=?').bind('user_manual','same-time-a').run();
+  assert.notEqual((await probe()).version, edited.version);
+  const beforeInsert = await probe();
+  await db.prepare('INSERT INTO expenses(id,scope,amount,category,date,created_at) VALUES (?,?,?,?,?,?)')
+    .bind('revision-insert','user_manual',1,'Other','2026-11-30',1).run();
+  assert.notEqual((await probe()).version, beforeInsert.version, 'expense writes change the version before deferred audit');
+  assert.equal((await request('/api/sync-version?scope=user_someone_else')).status, 403);
+});
+
+test('initial chat submission saves without a pre-read and replays retain ownership and content checks', async t => {
+  const { db, env, request } = await manualSession(t);
+  env.AI = { async run() { return {response:'{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}'}; } };
+  let preparationReads = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = sql => {
+    if (sql.includes('AS record_json') && sql.includes('AS value_json')) preparationReads++;
+    return prepare(sql);
+  };
+  const id = 'new-chat-fast-save-001';
+  const input = 'Coffee 25';
+  const body = {userId:'user_manual',input,commandId:id,chatMessage:{
+    id,role:'user',content:input,clientMutationId:id,attemptNo:1,requestId:'new-chat-fast-request-001',timestamp:123
+  }};
+  const first = await request('/api/voice-command','POST',body);
+  assert.equal(first.status,200,await first.clone().text());
+  assert.equal(preparationReads,0);
+  const duplicate = await request('/api/voice-command','POST',body);
+  assert.equal(duplicate.status,200);
+  assert.equal((await duplicate.json()).data.expense.id,(await first.json()).data.expense.id);
+  const tampered = await request('/api/voice-command','POST',{
+    ...body,input:'Coffee 99',chatMessage:{...body.chatMessage,content:'Coffee 99'}
+  });
+  assert.equal(tampered.status,409);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM expenses').first()).n,1);
+  assert.equal(preparationReads,2);
+});
+
+test('single-entry command rolls back the expense when its final receipt write fails', async t => {
+  const { env, db, request } = await manualSession(t);
+  let rulesStarted = false;
+  const prepare = db.prepare.bind(db);
+  t.mock.method(db, 'prepare', sql => {
+    if (sql.includes('FROM category_rules')) rulesStarted = true;
+    if (sql.includes('SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM expenses')) {
+      // Force execution of a failing second statement in the same D1 batch.
+      return { bind: () => prepare("SELECT json('invalid JSON')") };
+    }
+    return prepare(sql);
+  });
+  env.AI = { async run() {
+    assert.equal(rulesStarted, true, 'the classifier shortcut starts rules before model parsing');
+    return { response: '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}' };
+  } };
+  const id = 'atomic-expense-test-001';
+  const input = '咖啡25';
+  const result = await request('/api/voice-command', 'POST', {
+    userId:'user_manual', input, commandId:id,
+    chatMessage:{id, role:'user', content:input, clientMutationId:id, requestId:id, attemptNo:1},
+  });
+  assert.equal(result.status, 500);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM expenses').first()).n, 0);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM audit_log').first()).n, 0);
+});
+
+test('DeepSeek ledger query plans read the scoped date window without a second model call', async t => {
+  const {db, env, request} = await manualSession(t);
+  env.CHAT_AGENT_QUERIES = '1';
+  let calls = 0;
+  env.AI = { async run(_model, options) {
+    calls++;
+    const {input} = JSON.parse(options.messages.at(-1).content);
+    return { response: JSON.stringify({action:'query_ledger', query:{
+      period: input.includes('今天') ? 'today' : input.includes('上周') ? 'last_week' : 'this_week',
+      type:'expense', category:'Food & Dining', member:'all',
+    }}) };
+  }};
+  for (const [i, scope, date, amount, deleted] of [
+    [1,'user_manual','2026-11-30',20,null],
+    [2,'user_manual','2026-12-02',8,null],
+    [3,'user_manual','2026-11-29',7,null],
+    [4,'user_other','2026-11-30',100,null],
+    [5,'user_manual','2026-11-30',43,1],
+  ]) {
+    await db.prepare('INSERT INTO expenses(id,scope,amount,category,date,created_at,deleted_at) VALUES(?,?,?,?,?,?,?)')
+      .bind('ledger-query-'+i,scope,amount,'Food & Dining',date,1,deleted).run();
+  }
+  for (const [input, amount, count] of [
+    ['今天共花了多少钱',20,1],
+    ['这周有几笔餐饮',28,2],
+    ['上周餐饮花了多少钱',7,1],
+  ]) {
+    const response = await request('/api/voice-command','POST',{userId:'user_manual',input,referenceDate:'2026-11-30'});
+    assert.equal(response.status,200);
+    assert.match((await response.json()).message,new RegExp(`¥${amount}[.]00.*${count} 笔`));
+  }
+  assert.equal(calls,3);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM expenses').first()).n,5);
+});
+
+test('historical snapshots reuse results and invalidate both months on a move', async t => {
+  const { db, env, request } = await manualSession(t);
+  let modelCalls = 0, ledgerReads = 0;
+  env.AI = { async run() { return { response: 'Monthly analysis ' + (++modelCalls) }; } };
+  const prepare = db.prepare.bind(db);
+  db.prepare = sql => {
+    if (sql.includes('FROM expenses') && sql.includes('date BETWEEN')) ledgerReads++;
+    return prepare(sql);
+  };
+  await db.prepare('INSERT INTO expenses(id,scope,amount,category,date,created_at,type,by_id) VALUES(?,?,?,?,?,?,?,?)')
+    .bind('historical-1','user_manual',28,'Food & Dining','2026-09-02',1,'expense','manual').run();
+  await db.prepare('INSERT INTO expenses(id,scope,amount,category,date,created_at,type,by_id) VALUES(?,?,?,?,?,?,?,?)')
+    .bind('historical-2','user_manual',15,'Shopping','2026-08-02',1,'expense','someone-else').run();
+  const stats = async (month, member = 'all') => (await request('/api/stats/monthly?scope=user_manual&month='+month+'&member='+member)).json();
+  const report = async () => (await request('/api/report','POST',{userId:'user_manual',month:'2026-09'})).json();
+  assert.equal((await stats('2026-09','manual')).expense,28);
+  assert.equal((await stats('2026-09','manual')).byCategory['Food & Dining'],28);
+  assert.equal(ledgerReads,1);
+  assert.equal((await stats('2026-08','manual')).expense,0);
+  assert.equal((await report()).report,'Monthly analysis 1');
+  assert.equal((await report()).report,'Monthly analysis 1');
+  await db.prepare('UPDATE expenses SET amount=21 WHERE id=?').bind('historical-2').run();
+  assert.equal((await report()).report,'Monthly analysis 2');
+  await db.prepare('UPDATE expenses SET date=? WHERE id=?').bind('2026-08-03','historical-1').run();
+  assert.equal((await stats('2026-09','manual')).expense,0);
+  assert.equal((await stats('2026-08','manual')).expense,28);
+  const category = await (await request('/api/expenses/user_manual?month=2026-08&member=manual&category=Food%20%26%20Dining')).json();
+  assert.deepEqual(category.expenses.map(entry => entry.id), ['historical-1']);
+  await db.prepare('UPDATE expenses SET deleted_at=100 WHERE id=?').bind('historical-1').run();
+  assert.equal((await stats('2026-08','manual')).expense,0);
+  await db.prepare('UPDATE expenses SET deleted_at=NULL WHERE id=?').bind('historical-1').run();
+  assert.equal((await stats('2026-08','manual')).expense,28);
+});
+
+test('a disconnected chat stream still saves its final reply for the next bootstrap', async t => {
+  const { env, request, backgroundTasks } = await manualSession(t);
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  env.AI = { async run() {
+    await barrier;
+    return { response: '{"type":"expense","amount":25,"merchant":"Coffee","category":"Food & Dining"}' };
+  } };
+  const id = 'disconnect-reply-001';
+  const input = '咖啡25';
+  const response = await request('/api/voice-command','POST',{userId:'user_manual',input,commandId:id,
+    chatMessage:{id,role:'user',content:input,clientMutationId:id,requestId:id,attemptNo:1}
+  },{Accept:'application/x-ndjson'});
+  const reader = response.body.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value), /prepared/);
+  await reader.cancel();
+  release();
+  await Promise.all(backgroundTasks);
+  const boot = await (await request('/api/bootstrap')).json();
+  assert.equal(boot.chat.messages.find(message=>message.replyTo===id)?.expense.amount,25);
+  assert.equal(boot.expenses.length,1);
+});
+
+test('bootstrap returns only changed data for a matching authorized ledger version', async t => {
+  const { request } = await manualSession(t);
+  const bootstrap = async (query='') => (await request('/api/bootstrap'+query)).json();
+  const initial = await bootstrap();
+  const suffix = `?expenseScope=user_manual&expenseVersion=${initial.expenseVersion}`;
+  const hit = await bootstrap(suffix);
+  assert.equal(hit.expenseUnchanged,true);
+  assert.equal(hit.expenses,undefined);
+  await request('/api/chat/user_manual','POST',{id:'cache-chat-change',role:'ai',timestamp:1,content:'Reply'});
+  const changedChat = await bootstrap(suffix);
+  assert.equal(changedChat.expenseUnchanged,true);
+  assert.notEqual(changedChat.chatVersion,initial.chatVersion);
+  assert.equal(changedChat.chat.messages[0].content,'Reply');
+  assert.ok(Array.isArray((await bootstrap('?expenseScope=user_other&expenseVersion='+initial.expenseVersion)).expenses));
+  await request('/api/expenses','POST',manualBody);
+  const changedLedger = await bootstrap(suffix);
+  assert.equal(changedLedger.expenses.length,1);
+  assert.notEqual(changedLedger.expenseVersion,initial.expenseVersion);
+});
+
+test('cron snapshots skip unchanged ledger parts and rebuild only the changed component', async t => {
+  const {db,env,request} = await manualSession(t);
+  const finance = env.FINANCE_MEMORY.get(env.FINANCE_MEMORY.idFromName('user_manual'));
+  const dumps = [];
+  const dump = finance.dumpStorageForBackup.bind(finance);
+  t.mock.method(finance,'dumpStorageForBackup',parts=>{dumps.push(parts);return dump(parts);});
+  const cron = () => app.scheduled({scheduledTime:Date.now()},env,{});
+  await cron();
+  await cron();
+  assert.deepEqual(dumps,[['expenses','chat','metadata']]);
+  await request('/api/chat/user_manual','POST',{id:'new-backup-message',role:'ai',timestamp:1,content:'A changed chat'});
+  await cron();
+  assert.deepEqual(dumps.at(-1),['chat']);
+  assert.match((await db.prepare('SELECT value FROM do_backups WHERE scope=? AND key=?').bind('user_manual','chatMessages').first()).value,/A changed chat/);
 });

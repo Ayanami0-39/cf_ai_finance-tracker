@@ -160,17 +160,33 @@ function FiscusManualEntry({ scopeId, categories, onClose, onSaved }) {
     ] }),
   ] }) });
 }
+function FiscusActivityMonthSelector({ expenses, scopeId, month, onMonthChange }) {
+  const t = window.FiscusUI.translate;
+  const queue = FiscusUseQueue();
+  const account = Jo();
+  const entries = queue.entries.filter(entry => FiscusLedger.owns(entry, account, scopeId));
+  const months = [...new Set([
+    ...expenses.map(expense => expense.date?.slice(0, 7)),
+    ...entries.filter(entry => entry.kind === 'manual').map(entry => entry.expense.date.slice(0, 7)),
+    month === 'all' ? null : month,
+  ].filter(value => /^\d{4}-(?:0[1-9]|1[0-2])$/.test(value)))].sort().reverse();
+  return v.jsxs('label', { className: 'fiscus-filter fiscus-month-picker', children: [
+    v.jsx('span', { className: 'fiscus-filter-label', children: month === 'all' ? t('所有月份') : FiscusLedger.monthLabel(month) }),
+    v.jsxs('select', { value: month, 'aria-label': t('选择月份'), onChange: event => onMonthChange(event.target.value),
+      children: [v.jsx('option', { value: 'all', children: t('所有月份') }), ...months.map(value => v.jsx('option', { value, children: FiscusLedger.monthLabel(value) }, value))] }),
+    v.jsx('span', { className: 'fiscus-month-chevron', 'aria-hidden': true, children: '⌄' }),
+  ] });
+}
+
 function FiscusActivityTools({ expenses, scopeId, month, onMonthChange, canWrite, onSaved }) {
   const t = window.FiscusUI.translate, queue = FiscusUseQueue();
   const [open, setOpen] = T.useState(false), [notice, setNotice] = T.useState('');
   const [pendingId, setPendingId] = T.useState(null);
   const account = Jo(), entries = queue.entries.filter(entry => FiscusLedger.owns(entry, account, scopeId));
-  const months = [...new Set([...expenses.map(expense => expense.date?.slice(0, 7)), ...entries.filter(entry => entry.kind === 'manual').map(entry => entry.expense.date.slice(0, 7)), month === 'all' ? null : month].filter(value => /^\d{4}-(?:0[1-9]|1[0-2])$/.test(value)))].sort().reverse();
   T.useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 6000); return () => clearTimeout(timer); }, [notice]);
   T.useEffect(() => { if (pendingId && queue.receipts.some(item => item.id === pendingId && FiscusLedger.owns(item, account, scopeId))) { setNotice('已同步'); setPendingId(null); } }, [pendingId, queue.receipts, account?.username, scopeId]);
   return v.jsxs('div', { className: 'fiscus-activity-tools', children: [
     v.jsxs('div', { className: 'fiscus-month-actions', children: [
-      v.jsxs('label', { className: 'fiscus-filter fiscus-month-picker', children: [v.jsx('span', { className: 'fiscus-filter-label', children: month === 'all' ? t('所有月份') : FiscusLedger.monthLabel(month) }), v.jsxs('select', { value: month, 'aria-label': t('选择月份'), onChange: event => onMonthChange(event.target.value), children: [v.jsx('option', { value: 'all', children: t('所有月份') }), ...months.map(value => v.jsx('option', { value, children: FiscusLedger.monthLabel(value) }, value))] }), v.jsx('span', { className: 'fiscus-month-chevron', 'aria-hidden': true, children: '⌄' })] }),
       canWrite && v.jsxs('button', { type: 'button', className: 'fiscus-new-entry', onClick: () => setOpen(true), children: [v.jsx('span', { 'aria-hidden': true, children: '+' }), t('新增记录')] }),
     ] }),
     (entries.length > 0 || queue.error) && v.jsxs('details', { className: 'fiscus-pending-card', children: [v.jsx('summary', { children: t('设备上的待同步记录') + (entries.length ? ` · ${entries.length}` : '') }), v.jsx(FiscusPendingEntries, { account, scopeId })] }),
@@ -192,4 +208,74 @@ function FiscusUndoToast({ items, onUndo, onDismiss }) {
     v.jsx('button', { type: 'button', disabled: item.status === 'restoring', onClick: () => onUndo(item), children: t(item.status === 'restoring' ? '正在恢复' : item.status === 'error' ? '重试撤销' : '撤销') }),
     v.jsx('button', { type: 'button', className: 'fiscus-undo-dismiss', 'aria-label': t('关闭撤销提示'), disabled: item.status === 'restoring', onClick: () => onDismiss(item.token), children: '×' }),
   ] }, item.token)) });
+}
+
+function FiscusProjectAvatars({ members }) {
+  const hidden = members.slice(2);
+  return v.jsxs('span', { className: 'fiscus-project-avatars', children: [
+    ...members.slice(0, 2).map((member, index) => v.jsx('span', {
+      className: 'fiscus-project-avatar', title: member.name,
+      'aria-label': member.name, role: 'img', children: member.emoji || '🙂',
+    }, index)),
+    hidden.length > 0 && v.jsx('span', {
+      className: 'fiscus-project-avatar fiscus-project-avatar-more',
+      title: hidden.map(member => member.name).join(', '),
+      children: '…',
+    }),
+  ] });
+}
+
+function FiscusActivityKey(scope, month, category, member, query) {
+  return 'fiscus:activity-position:' + JSON.stringify([Jo()?.username || '', scope, month, category, member, query.trim()]);
+}
+
+const fiscusActivityPositions = new Map();
+const fiscusActivitySaveTimers = new Map();
+
+function FiscusActivityPosition(key) {
+  if (fiscusActivityPositions.has(key)) return fiscusActivityPositions.get(key);
+  try {
+    const position = JSON.parse(sessionStorage.getItem(key) || 'null');
+    if (Number.isFinite(position?.top) && Number.isSafeInteger(position?.limit)) {
+      return { top: Math.max(0, position.top), limit: Math.max(10, Math.min(10000, position.limit)) };
+    }
+  } catch { /* Browsing can continue without local state. */ }
+  return { top: 0, limit: 10 };
+}
+
+function FiscusUseActivityScroll(key, limit, records) {
+  const scroll = T.useRef(null);
+  const pending = T.useRef(null);
+  T.useLayoutEffect(() => { pending.current = FiscusActivityPosition(key).top; }, [key]);
+  T.useLayoutEffect(() => {
+    const element = scroll.current;
+    if (!element || pending.current === null) return;
+    const target = pending.current;
+    let frame;
+    const restore = () => {
+      if (pending.current === null || !element.clientHeight || (target > 0 && !records)) return;
+      element.scrollTop = target;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        element.scrollTop = target;
+        if (element.scrollTop >= target - 1 || limit >= records) pending.current = null;
+      });
+    };
+    restore();
+    const observer = new ResizeObserver(restore);
+    observer.observe(element);
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+  }, [key, limit, records]);
+  const save = event => {
+    const element = event.currentTarget;
+    if (!element.clientHeight || pending.current !== null) return;
+    const position = { top: element.scrollTop, limit };
+    fiscusActivityPositions.set(key, position);
+    clearTimeout(fiscusActivitySaveTimers.get(key));
+    fiscusActivitySaveTimers.set(key, setTimeout(() => {
+      fiscusActivitySaveTimers.delete(key);
+      try { sessionStorage.setItem(key, JSON.stringify(position)); } catch {}
+    }, 120));
+  };
+  return { scroll, save };
 }

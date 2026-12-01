@@ -35,7 +35,7 @@ function runtimeEnv(env: Env): Env {
         return new Proxy(stub, {
           get(object, key) {
             const value = Reflect.get(object, key);
-            if (typeof value !== 'function' || key === 'bindScope') return value;
+            if (typeof value !== 'function' || key === 'bindScope' || key === 'runChatCommand') return value;
             return async (...args: unknown[]) => {
               await object.bindScope(id.name!);
               // RPC methods are callable proxies: `.apply` would itself be a remote
@@ -161,6 +161,12 @@ admin.post('/api/admin/storage-migration', async (c) => {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/manifest.webmanifest' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const asset = uiAssets[pathname];
+      return new Response(request.method === 'HEAD' ? null : asset.body, {
+        headers: { 'Content-Type': asset.contentType, 'Cache-Control': 'public, max-age=3600', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
     if (pathname === '/api/admin/storage-migration' || pathname === '/api/admin/storage-migration/assets') return admin.fetch(request, env, ctx);
     if (env.APP_STORAGE_MODE === 'migration' && pathname.startsWith('/api/')) {
       return new Response(JSON.stringify({ success: false, error: 'Temporarily unavailable. Please try again shortly.' }), {

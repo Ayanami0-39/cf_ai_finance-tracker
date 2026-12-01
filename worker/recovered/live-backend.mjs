@@ -3,6 +3,10 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Hono as Hono2 } from 'hono';
 import { cors } from 'hono/cors';
+import { planChat } from '../ai/chat-agent';
+import { ledgerBounds } from '../ai/ledger-query';
+import { d1GetChatPage } from '../db/chat';
+import { monthlySnapshot, previousMonth, validMonth } from '../db/monthly-snapshots';
 
 function rowToRecurring(r) {
   return {
@@ -141,23 +145,28 @@ async function d1DeleteNotification(db, scope, id) {
 }
 async function writeDoStorageBackup(db, doClass, scope, entries, now = Date.now()) {
   const stmts = [];
+  const sizes = [];
   let bytes = 0;
   for (const [key, value] of Object.entries(entries)) {
     const json = JSON.stringify(value);
     if (typeof json !== "string") continue;
     const size = new TextEncoder().encode(json).length;
     bytes += size;
+    sizes.push(size);
     stmts.push(
       db.prepare(
         `INSERT INTO do_backups (do_class, scope, key, value, bytes, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT (do_class, scope, key)
-           DO UPDATE SET value = excluded.value, bytes = excluded.bytes, updated_at = excluded.updated_at`
+           DO UPDATE SET value = excluded.value, bytes = excluded.bytes, updated_at = excluded.updated_at
+           WHERE do_backups.value IS NOT excluded.value`
       ).bind(doClass, scope, key, json, size, now)
     );
   }
-  if (stmts.length > 0) await db.batch(stmts);
-  return { keys: stmts.length, bytes };
+  const results = stmts.length ? await db.batch(stmts) : [];
+  const changed = results.reduce((sum, result) => sum + Number(result.meta.changes > 0), 0);
+  const changedBytes = results.reduce((sum, result, index) => sum + (result.meta.changes > 0 ? sizes[index] : 0), 0);
+  return { keys: stmts.length, bytes, changed, changedBytes };
 }
 async function deleteDoBackupKeys(db, doClass, scope, keys) {
   if (keys.length === 0) return;
@@ -244,7 +253,7 @@ class FinanceMemory extends DurableObject {
   sockets = /* @__PURE__ */ new Set();
   constructor(ctx, env) {
     super(ctx, env);
-    void this.scheduleNextAlarm();
+    if (env.APP_STORAGE_MODE !== "d1") void this.scheduleNextAlarm();
   }
   // ==================== WebSocket 实时同步 ====================
   /**
@@ -256,6 +265,9 @@ class FinanceMemory extends DurableObject {
     const isWsUpgrade = (url.pathname.endsWith("sync-ws") || url.pathname.endsWith("/ws")) && request.headers.get("Upgrade")?.toLowerCase() === "websocket";
     if (isWsUpgrade) {
       const pair = new WebSocketPair();
+      if (typeof WebSocketRequestResponsePair !== "undefined") {
+        this.ctx.setWebSocketAutoResponse?.(new WebSocketRequestResponsePair("ping", "pong"));
+      }
       this.ctx.acceptWebSocket(pair[1]);
       this.sockets.add(pair[1]);
       pair[1].addEventListener("close", () => this.sockets.delete(pair[1]));
@@ -276,7 +288,7 @@ class FinanceMemory extends DurableObject {
   /** 广播数据变更事件：scope 内所有在线设备立即收到（多设备实时同步） */
   broadcastChange(event) {
     const data = JSON.stringify({ kind: "fiscus-change", ...event, ts: Date.now() });
-    for (const ws of this.sockets) {
+    for (const ws of this.ctx.getWebSockets?.() ?? this.sockets) {
       try {
         ws.send(data);
       } catch {
@@ -289,24 +301,25 @@ class FinanceMemory extends DurableObject {
     await this.ctx.storage.put(FinanceMemory.ALARM_KEY, next.getTime());
     await this.ctx.storage.setAlarm(next.getTime());
   }
-  /** 计算最近一个触发日：若本月触发日已过，取下个月对应日，否则取本月对应日 */
-  getNextOccurrence(reference = /* @__PURE__ */ new Date()) {
-    const tomorrow = new Date(reference);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    tomorrow.setHours(0, 5, 0, 0);
-    return tomorrow;
+  /** Next daily check at 00:05 in the app's UTC+8 ledger time. */
+  getNextOccurrence(reference = new Date()) {
+    const offset = 8 * 3600000;
+    const next = new Date(reference.getTime() + offset);
+    next.setUTCHours(0, 5, 0, 0);
+    if (next.getTime() <= reference.getTime() + offset) next.setUTCDate(next.getUTCDate() + 1);
+    return new Date(next.getTime() - offset);
   }
-  async alarm() {
+  async alarm(reference = new Date(), daily = true) {
     const scope = this.extractScope();
-    const today = /* @__PURE__ */ new Date();
-    const dateStr = today.toISOString().slice(0, 10);
-    const month = dateStr.slice(0, 7);
+    const today = new Date(reference.getTime() + 8 * 3600000);
+    const month = today.toISOString().slice(0, 7);
     try {
       const recs = await d1GetRecurring(this.env.DB, scope);
       if (recs.length === 0) return;
-      const todayDay = today.getDate();
+      const todayDay = today.getUTCDate();
       await Promise.all(
-        recs.filter((r) => r.active && r.lastRun !== month && todayDay >= Math.min(r.dayOfMonth, daysInMonth(today))).map(async (rec) => {
+        recs.filter((r) => r.active && r.lastRun !== month && todayDay >= Math.min(r.dayOfMonth, daysInMonth(today)) &&
+          new Date(r.createdAt + 8 * 3600000).toISOString().slice(0, 10) <= `${month}-${String(Math.min(r.dayOfMonth, daysInMonth(today))).padStart(2, "0")}`).map(async (rec) => {
           try {
             const dayToUse = Math.min(rec.dayOfMonth, daysInMonth(today));
             const expense = recurringToExpense(rec, `${month}-${String(dayToUse).padStart(2, "0")}`);
@@ -345,11 +358,11 @@ class FinanceMemory extends DurableObject {
           }
         })
       );
-      await Promise.all(
+      if (daily) await Promise.all(
         recs.filter((r) => {
           if (!r.active || r.lastRemind === month) return false;
           const dueDay = Math.min(r.dayOfMonth, daysInMonth(today));
-          const dueDate = new Date(today.getFullYear(), today.getMonth(), dueDay);
+          const dueDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), dueDay));
           const diffDays = Math.ceil((dueDate.getTime() - today.getTime()) / 864e5);
           return diffDays >= 0 && diffDays <= 3;
         }).map(async (rec) => {
@@ -368,7 +381,7 @@ class FinanceMemory extends DurableObject {
     } catch (err) {
       console.error(`Recurring alarm failed for scope ${scope}:`, err);
     } finally {
-      await this.scheduleNextAlarm();
+      if (daily) await this.scheduleNextAlarm();
     }
   }
   extractScope() {
@@ -552,7 +565,7 @@ class FinanceMemory extends DurableObject {
   }
 }
 function daysInMonth(d) {
-  return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
 }
 async function addAuditToD1(env, scope, entry) {
   try {
@@ -1097,133 +1110,17 @@ const EXPENSE_CATEGORIES = [
   "Travel",
   "Other"
 ];
-function getExpenseEntryPrompt(input, memberName, today) {
-  const memberLine = memberName ? `
-CURRENT USER: This entry is recorded by family member "${memberName}". You may address them naturally in the reply.
-` : "";
-  const ex = (offsetDays) => {
-    const d = new Date(Date.now() + 8 * 36e5 + offsetDays * 864e5);
-    return d.toISOString().split("T")[0];
-  };
-  const yesterday = ex(-1);
-  const yesterMonthDay = `${Number(yesterday.slice(5, 7))}月${Number(yesterday.slice(8))}日`;
-  const lastMonthDay = `${Number(yesterday.slice(5, 7))}月${Number(yesterday.slice(8))}日`;
-  const todayLine = today ? `
-TODAY'S DATE: ${today} (Beijing time). Resolve ALL relative dates strictly from TODAY'S DATE by ARITHMETIC: 昨天 = TODAY minus 1 day, 前天 = TODAY minus 2 days. Compute the date yourself from TODAY'S DATE - NEVER guess, copy an example date, or use a cached/stale date.
-` : "";
-  return `You are a bilingual (Chinese/English) financial assistant helping a user log a transaction. The user may speak Chinese or English.
-${memberLine}${todayLine}
-USER SAID: "${input}"
+function getExpenseEntryPrompt(input, today) {
+  return `Parse one Chinese or English transaction. Return only JSON:
+{"type":"expense","amount":35.5,"merchant":"咖啡","category":"Food & Dining","date":null}
+Use a positive numeric amount. Ignore date numbers and thousands separators. 三十五块五 = 35.5, 一百二 = 120.
+Money paid is expense. Salary, proceeds, reimbursements, refunds and rewards received are income (宣讲会提问红包300 is income, 给妈妈发红包500 is expense). For mixed input choose the largest transaction.
+Use the shortest clear merchant or item name. For income use the source noun without verbs or 收入/到账 suffix and category Income.
+Expense categories: Food & Dining (咖啡/买菜), Transportation (打车/快递), Shopping (衣服/网购), Entertainment (游戏/会员), Bills & Utilities (房租/话费), Healthcare, Education, Personal Care, Travel (酒店/旅游), Other.
+Use null for date if unmentioned. Resolve relative dates using the Beijing reference date below. For month/day without a year, use this year unless it would be in the future, then use last year. Accept spaces in dates.
 
-YOUR TASK:
-1. FIRST determine transaction type: "expense" (user spent money) or "income" (user received money)
-2. Extract the amount
-3. Identify the merchant/source name
-4. Categorize the transaction
-5. Extract the transaction date if the user mentions one (see DATE RULES)
-6. Reply in the SAME language the user used (Chinese input → Chinese reply)
-7. Do NOT write any confirmation message - the reply text is generated by the app. Only output the structured JSON fields.
-
-TRANSACTION TYPE RULES:
-- Spent/paid/bought or 花了/买了/付了/消费/打车/充了 → expense
-- received/salary or 工资/到账/收了/收红包/转账收入/卖二手/报销/退款/奖金/奖励/补贴/利息 → income
-- Reward/received nouns WITHOUT a giving verb (红包/奖励/奖金/补贴/稿费/劳务费/奖学金/中奖/佣金/分红 as the thing the user GOT, e.g. "宣讲会提问红包300", "活动奖励100", "稿费800") → income
-- Giving verbs 给/发给/送给 + 红包/奖金 mean the user PAID OUT → expense (e.g. "给妈妈发红包500")
-- Income keywords take priority; mixed sentence picks the DOMINANT transaction by amount
-- Example: "工资到账8000，花了50买咖啡" → type=income, amount=8000, category=Income, merchant=工资
-
-DATE RULES (IMPORTANT):
-- "昨天花了50" → yesterday's date = TODAY minus 1 day (${yesterday}). Compute it from TODAY'S DATE, do not copy example dates
-- "今天" → TODAY'S DATE; "前天" → TODAY minus 2 days; "上周五/X天前" → resolve from TODAY'S DATE
-- Spaces inside dates are still dates: "7 月 5 日" → "YYYY-07-05", "8 月 15 号" → "YYYY-08-15" - ALWAYS fill the "date" field when the input mentions any date
-- "${yesterMonthDay}工资3000" → date="${yesterday}" (year = current year unless it would be in the future, then last year)
-- "2025-08-31" / "2025年8月31日" → that exact date
-- NO date mentioned → omit the "date" field entirely (defaults to today)
-- Return date ONLY in "YYYY-MM-DD" format
-
-AMOUNT EXTRACTION RULES:
-- "$50", "50 dollars", "fifty dollars", "50 bucks", "80刀" → 80
-- "¥35", "35元", "七块" → 7
-- "50块" → 50, "35块5" → 35.5, "五十三块五" → 53.5
-- "25,000" / "1,500" → strip thousands separators → 25000 / 1500 (commas are NOT decimal points)
-- Numbers inside dates ("8月27号", "2026年") are DATES, never amounts
-- Chinese numerals: 一~十百千万, 两 → digits; 十五→15; 二十三→23; 一百二→120; 两百五→250
-- If ambiguous, best guess. Always return a number.
-
-CATEGORIZATION RULES (Chinese hints):
-- 咖啡,餐厅,外卖,奶茶,三餐,买菜,超市,火锅,水果 → Food & Dining
-- 打车,滴滴,地铁,公交,加油,停车,高铁,机票,快递 → Transportation
-- 淘宝,京东,拼多多,衣服,鞋子,数码,网购 → Shopping
-- 电影,游戏,会员,演唱会,桌游,KTV,娱乐 → Entertainment
-- 房租,水电,煤气,网费,话费,物业 → Bills & Utilities
-- 医院,药店,买药,看病,体检,牙医 → Healthcare
-- 书,课程,学费,培训,考试,网课 → Education
-- 理发,健身,瑜伽,美容,护肤 → Personal Care
-- 酒店,民宿,签证,旅游 → Travel
-- English: coffee/restaurant → Food & Dining; gas/uber/parking → Transportation; clothes/electronics → Shopping; movies/games → Entertainment; rent/utilities → Bills & Utilities; doctor/pharmacy → Healthcare; books/courses → Education; haircut/gym → Personal Care; hotels/flights → Travel; else → Other
-
-INCOME RULES:
-- All income transactions use category "Income" (not in the list above)
-
-MERCHANT EXTRACTION RULES:
-- Extract brand/store names: 星巴克,瑞幸,麦当劳,美团,淘宝,盒马 etc.
-- No clear merchant → use main subject ("咖啡" → "咖啡", "coffee" → "Coffee")
-- Keep it short and clean
-- INCOME source: strip verbs and suffixes, keep the CORE NOUN ONLY.
-  "卖了课件收入300" → merchant "课件" (NOT 卖课件/卖了课件收入); "收到红包200" → "红包"; "工资到账8000" → "工资"
-
-EXAMPLES (bilingual):
-
-Input: "I spent $50 on Starbucks"
-Output: { "type": "expense", "amount": 50, "merchant": "Starbucks", "category": "Food & Dining" }
-
-Input: "我在星巴克花了35块买拿铁"
-Output: { "type": "expense", "amount": 35, "merchant": "星巴克", "category": "Food & Dining" }
-
-Input: "今天午饭花了三十五块五"
-Output: { "type": "expense", "amount": 35.5, "merchant": "午饭", "category": "Food & Dining", "date": "${today ?? "TODAY"}" }
-
-Input: "工资到账8000"
-Output: { "type": "income", "amount": 8000, "merchant": "工资", "category": "Income" }
-
-Input: "${lastMonthDay}工资3000¥"
-Output: { "type": "income", "amount": 3000, "merchant": "工资", "category": "Income", "date": "${yesterday}" }
-
-Input: "8月27号工资25,000"
-Output: { "type": "income", "amount": 25000, "merchant": "工资", "category": "Income", "date": "TODAY_YEAR-08-27" }
-
-Input: "昨天打车花了30"
-Output: { "type": "expense", "amount": 30, "merchant": "打车", "category": "Transportation", "date": "${yesterday}" }
-
-Input: "收了个红包 200 块"
-Output: { "type": "income", "amount": 200, "merchant": "红包", "category": "Income" }
-
-Input: "宣讲会提问红包300"
-Output: { "type": "income", "amount": 300, "merchant": "宣讲会提问红包", "category": "Income" }
-
-Input: "给妈妈发红包500"
-Output: { "type": "expense", "amount": 500, "merchant": "红包", "category": "Other" }
-
-Input: "卖课件收入500块"
-Output: { "type": "income", "amount": 500, "merchant": "课件", "category": "Income" }
-
-Input: "打车去机场花了45"
-Output: { "type": "expense", "amount": 45, "merchant": "打车", "category": "Transportation" }
-
-OUTPUT FORMAT (CRITICAL - your ENTIRE response is machine-parsed as JSON):
-{
-  "type": "<expense|income>",
-  "amount": <number>,
-  "merchant": "<string>",
-  "category": "<category or Income>",
-  "date": "<YYYY-MM-DD, only when the user mentioned a date>"
-}
-
-CRITICAL:
-1. Your ENTIRE response must be ONE raw JSON object: the first character is { and the last character is }
-2. NO markdown code blocks (never wrap output in triple backticks), NO explanation, NO text before or after the JSON
-3. Field names and string values use double quotes; "amount" is a bare number (35, never "35元")
-4. Output ONLY the fields shown in OUTPUT FORMAT - never add extra fields, never write any confirmation text`;
+TODAY'S DATE: ${today}
+USER SAID: ${JSON.stringify(input)}`;
 }
 const SYSTEM_MESSAGE$1 = `You are a transaction-parsing engine. Convert the user's message into ONE structured JSON object. Chinese and English input both supported. Accuracy of extraction is your only goal.`;
 const AI_CONFIG = {
@@ -1238,10 +1135,10 @@ function toTodayStr() {
   const bj = new Date(Date.now() + 8 * 36e5);
   return `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, "0")}-${String(bj.getUTCDate()).padStart(2, "0")}`;
 }
-async function processExpenseInput(AI, input, memberName, referenceDate) {
+async function processExpenseInput(AI, input, referenceDate) {
   const today = referenceDate || toTodayStr();
   try {
-    const userPrompt = getExpenseEntryPrompt(input, memberName, today);
+    const userPrompt = getExpenseEntryPrompt(input, today);
     const response = await AI.run(
       AI_CONFIG.model,
       {
@@ -1256,21 +1153,22 @@ async function processExpenseInput(AI, input, memberName, referenceDate) {
           }
         ],
         max_tokens: AI_CONFIG.max_tokens,
+        financeTask: "expense",
         ...AI_CONFIG.params
       }
     );
     const aiText = stripThinking(extractAiText(response));
     if (!aiText) {
-      console.error("[parse-expense] AI returned empty output, fallback to regex. input:", input, "rawResponse:", JSON.stringify(response).slice(0, 500));
+      console.error("[parse-expense] AI returned empty output, fallback to regex.");
       return fallbackParsing(input,today);
     }
     const parsed = extractJson(aiText);
     if (!parsed) {
-      console.error("[parse-expense] AI output is not valid JSON, fallback to regex. input:", input, "aiText:", aiText.slice(0, 500));
+      console.error("[parse-expense] AI output is not valid JSON, fallback to regex.");
       return fallbackParsing(input,today);
     }
     if (!isValidExpenseJson(parsed)) {
-      console.error("[parse-expense] AI JSON missing required fields or invalid category, fallback to regex. input:", input, "parsed:", JSON.stringify(parsed).slice(0, 500));
+      console.error("[parse-expense] AI JSON missing required fields or invalid category, fallback to regex.");
       return fallbackParsing(input,today);
     }
     let category = parsed.category;
@@ -1280,7 +1178,7 @@ async function processExpenseInput(AI, input, memberName, referenceDate) {
       type = "income";
       category = "Income";
       directionCorrected = true;
-      console.warn("[parse-expense] reward-like expression corrected expense→income. input:", input);
+      console.warn("[parse-expense] reward-like expression corrected expense→income.");
     }
     const rawMerchant = typeof parsed.merchant === "string" ? parsed.merchant : "Unknown";
     const merchant = type === "income" ? normalizeIncomeMerchant(rawMerchant) : rawMerchant;
@@ -1291,14 +1189,14 @@ async function processExpenseInput(AI, input, memberName, referenceDate) {
     } else if (!date && hasDateClue) {
       date = extractDate(input,today);
       if (date) {
-        console.warn("[parse-expense] AI omitted date, recovered from input via extractDate:", input, "->", date);
+        console.warn("[parse-expense] AI omitted date; recovered locally");
       }
     }
     const notes = [];
     if (hasDateClue && RELATIVE_DATE_RE.test(input)) {
       const localDate = extractDate(input,today);
       if (localDate && localDate !== date) {
-        console.warn("[parse-expense] AI relative date mismatch, corrected to local rule. input:", input, "ai:", date, "-> local:", localDate);
+        console.warn("[parse-expense] AI relative date mismatch, corrected to local rule.");
         date = localDate;
       }
     }
@@ -1335,10 +1233,6 @@ async function processExpenseInput(AI, input, memberName, referenceDate) {
         notes.push({ field: "日期", used: date, from: "rule", why: "AI 漏填日期，从原文提取" });
       }
     }
-    console.log(
-      "[parse-expense] ai ok:",
-      JSON.stringify({ type, amount: Number(parsed.amount), merchant, category, date })
-    );
     return {
       amount: Number(parsed.amount),
       merchant,
@@ -1362,7 +1256,7 @@ async function processExpenseInput(AI, input, memberName, referenceDate) {
     };
   } catch (error) {
     if(error instanceof Error && error.message === "AI response timed out")return {success:false,timedOut:true};
-    console.error("[parse-expense] AI call failed, fallback to regex. input:", input, "error:", error instanceof Error ? error.message : error);
+    console.error("[parse-expense] AI call failed, fallback to regex.");
     return fallbackParsing(input,today);
   }
 }
@@ -1456,7 +1350,7 @@ function extractJson(text) {
   return null;
 }
 function isValidExpenseJson(parsed) {
-  if (!parsed.amount || typeof parsed.category !== "string") {
+  if (!Number.isFinite(Number(parsed.amount)) || Number(parsed.amount) <= 0 || typeof parsed.category !== "string") {
     return false;
   }
   const category = parsed.category;
@@ -1664,75 +1558,27 @@ const INTENTS = {
   UNKNOWN: "UNKNOWN"
 };
 function getIntentPrompt(input) {
-  return `Classify the user's intent from their input.
+  return `Classify the Chinese or English request. Return only JSON like {"intent":"ADD_EXPENSE","confidence":0.95}.
+ADD_EXPENSE: actual one-off expense or income (午饭25元, 活动奖励300).
+QUERY: question, summary, advice or hypothetical spending.
+DELETE_EXPENSE: explicit deletion of a transaction.
+MANAGE_SUBSCRIPTION: create, edit or delete a recurring bill or subscription. A one-off reward or receipt is ADD_EXPENSE.
+HELP: asks how to use the app. UNKNOWN: unclear request.
 
-USER INPUT: "${input}"
-
-INTENTS:
-1. ADD_EXPENSE - User is logging/adding a new expense
-   Examples:
-   - "I spent $50 on coffee"
-   - "Bought groceries for $120"
-   - "Gas was $60"
-   - "我在星巴克花了35块买拿铁"
-   - "今天午饭花了三十五块五"
-   - "打车去机场花了45"
-   - "宣讲会提问奖励300"
-   - "收到活动奖金 500"
-
-2. QUERY - User is asking about their expenses/spending
-   Examples:
-   - "How much did I spend on food?"
-   - "What's my total this week?"
-   - "Show me my coffee expenses"
-   - "我这个月花了多少钱"
-   - "查一下我吃饭花了多少"
-
-3. DELETE_EXPENSE - User wants to delete/remove an expense
-   Examples:
-   - "Delete the pizza expense"
-   - "Remove the Starbucks payment"
-   - "Delete that $50 coffee"
-   - "Remove last expense"
-   - "Delete the wrong one"
-   - "删除上一笔记录"
-   - "把刚才那笔星巴克删掉"
-
-4. HELP - User needs help
-   Examples:
-   - "What can you do?"
-   - "Help"
-   - "你能做什么"
-
-5. MANAGE_SUBSCRIPTION - User wants to create/update/delete a recurring subscription
-   Examples:
-   - "每月 10 号记房租 3500 元，分类居住"
-   - "添加一个 iCloud 订阅，每月 6 号 6 元"
-   - "把房租改成 4000"
-   - "删掉 Netflix 订阅"
-   - "每月 5 号宽带费 99 元"
-
-6. UNKNOWN - Cannot determine intent
-
-RULES:
-- If mentions 每月/每月X号/订阅/扣款/自动重复/固定支出 or recurring/subscription → MANAGE_SUBSCRIPTION
-- IMPORTANT: a ONE-OFF reward / received-money statement is NOT a subscription. "宣讲会提问奖励300", "收了个红包200", "收到活动奖金500", "工资到账8000" → ADD_EXPENSE (income), never MANAGE_SUBSCRIPTION
-- If mentions "delete", "remove", "cancel", "undo" or 删除/去掉/撤销/删掉 → DELETE_EXPENSE
-- If mentions spending/buying WITH amount or 收入/到账/红包/奖励/奖金 keywords → ADD_EXPENSE
-- If asks questions about money or 怎么花/花了多少/查 → QUERY
-- Chinese input follows the same semantic rules
-
-OUTPUT (JSON only):
-{
-  "intent": "DELETE_EXPENSE",
-  "confidence": 0.95
-}`;
+USER INPUT: ${JSON.stringify(input)}`;
 }
 const INTENT_SYSTEM_MESSAGE = "You classify user intent accurately. Respond with JSON only.";
 const INTENT_CONFIG = {
   temperature: 0.1,
   max_tokens: 50
 };
+// Amount-first and category-first shorthand with an explicit currency.
+const ENTRY_AMOUNT = String.raw`(?:[¥￥$]\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:元|块钱?|cny|rmb|usd)?|\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:元|块钱?|cny|rmb|usd))`;
+const ENTRY_ITEM = "(?:餐饮|午餐|晚餐|早餐|午饭|晚饭|咖啡|奶茶|外卖|打车|地铁|公交|停车|加油|快递|房租|买菜|水果|超市|话费|水电|工资)";
+const ENTRY_PREFIX = String.raw`(?:(?:今天|昨天|前天)\s*)?(?:(?:帮我记|记一笔|记账|记录)\s*[:：]?\s*)?`;
+const ENTRY_SHORTHAND = new RegExp(
+  String.raw`^${ENTRY_PREFIX}(?:${ENTRY_AMOUNT}\s*(?:买|的)?\s*${ENTRY_ITEM}|${ENTRY_ITEM}\s*[:：]?\s*${ENTRY_AMOUNT})[。.!！]?$`, "i"
+);
 function detectFastIntent(input) {
   if (typeof input !== "string") return null;
   if (/^(你好|您好|嗨|哈喽|帮助|怎么用|你能做什么|hello|hi|help)[!！。.\s]*$/i.test(input.trim())) return INTENTS.HELP;
@@ -1745,6 +1591,7 @@ function detectFastIntent(input) {
   if (/[?？]|(如果|计划|打算|预算|能否|是否|应该|建议|how|why|should|could|will|can I)/i.test(input)) return null;
   if (/^(?:(?:今天|昨天|前天)\s*)?(?:(?:帮我)?(?:记账|记一笔|记录|支出)\s*[:：]?\s*)?(?:午餐|晚餐|早餐|午饭|晚饭|咖啡|奶茶|打车|出租车|地铁|公交|房租|买菜|购物|买手表|买衣服)\s*(?:花了?|付了?|支付)?\s*[¥￥$]?\s*\d+(?:\.\d{1,2})?\s*(?:元|块|cny|usd|rmb)?[。.!！]?$/i.test(input.trim())) return INTENTS.ADD_EXPENSE;
   if (/^(coffee|lunch|dinner|breakfast|groceries|taxi|bus|train|rent|salary|奶茶|咖啡|午饭|早餐|晚饭|打车|出租车|地铁|房租|工资)\s*[:：]?\s*[¥￥$]?\s*\d+(?:\.\d{1,2})?\s*(?:元|块|cny|usd|rmb)?$/i.test(input.trim())) return INTENTS.ADD_EXPENSE;
+  if (ENTRY_SHORTHAND.test(input.trim())) return INTENTS.ADD_EXPENSE;
   if (/(花了|买了|付了|消费了|到账|收入|工资|红包|奖励|spent|bought|paid|received|earned)/i.test(input) && /[0-9一二三四五六七八九十百千万两]/.test(input)) return INTENTS.ADD_EXPENSE;
   return null;
 }
@@ -1765,6 +1612,7 @@ async function classifyIntent(AI, input) {
         ],
         temperature: INTENT_CONFIG.temperature,
         max_tokens: INTENT_CONFIG.max_tokens,
+        financeTask: "intent",
         ...GLM_THINKING_OFF
       }
     );
@@ -1779,7 +1627,7 @@ async function classifyIntent(AI, input) {
       const intent = Object.values(INTENTS).includes(normalized) ? normalized : INTENTS.UNKNOWN;
       if (intent === INTENTS.UNKNOWN) return quickIntentDetection(input);
       if (intent === INTENTS.MANAGE_SUBSCRIPTION && REWARD_INCOME_HINT_RE.test(input) && !SUBSCRIPTION_HINT_RE.test(input) && quickIntentDetection(input) === INTENTS.ADD_EXPENSE) {
-        console.warn("[classify-intent] subscription misroute corrected → ADD_EXPENSE. input:", input);
+        console.warn("[classify-intent] subscription misroute corrected → ADD_EXPENSE.");
         return INTENTS.ADD_EXPENSE;
       }
       return intent;
@@ -1827,47 +1675,85 @@ function quickIntentDetection(input) {
   }
   return INTENTS.UNKNOWN;
 }
+const QUERY_CATEGORIES = {
+  "餐饮": "Food & Dining", "吃饭": "Food & Dining", "交通": "Transportation",
+  "购物": "Shopping", "娱乐": "Entertainment", "医疗": "Healthcare", "教育": "Education",
+};
+function queryPeriod(question, today) {
+  const month = today.slice(0, 7);
+  const previous = new Date(today.slice(0, 7) + "-01T00:00:00Z");
+  previous.setUTCMonth(previous.getUTCMonth() - 1);
+  if (/上个月|上月|last month/i.test(question)) return previous.toISOString().slice(0, 7);
+  if (/本月|这个月|this month/i.test(question)) return month;
+  if (/今天|today/i.test(question)) return today;
+  return "";
+}
+async function simpleLedgerQuery(db, auth, input, today) {
+  const source = input.trim().replace(/[？?。]$/, "").replace(/^查一下/, "");
+  const own = /^我(?:的)?/.test(source);
+  const question = source.replace(/^我(?:的)?/, "");
+  const zh = /^(今天|本月|这个月|上月|上个月)?(?:的)?(餐饮|吃饭|交通|购物|娱乐|医疗|教育)?(?:(?:一共|总共)?花了多少(?:钱)?|(?:的)?(支出|收入)(?:一共|总共)?(?:是)?多少(?:钱)?)$/.exec(question);
+  const en = /^(?:how much (?:did i spend|have i spent)(?: on (food|transportation|shopping))?(?: (today|this month|last month))?)$/i.exec(question);
+  if (!zh && !en) return null;
+  const period = queryPeriod(question, today);
+  const type = zh?.[3] === "收入" ? "income" : "expense";
+  const category = QUERY_CATEGORIES[zh?.[2]] || ({ food: "Food & Dining", transportation: "Transportation", shopping: "Shopping" })[en?.[1]?.toLowerCase()];
+  const bounds = period && (period.length === 7 ? [period + "-01", period + "-31"] : [period, period]);
+  const result = await db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(ROUND(amount * 100)), 0) AS cents
+    FROM expenses WHERE scope = ? AND deleted_at IS NULL AND COALESCE(type, 'expense') = ?
+      ${bounds ? "AND date BETWEEN ? AND ?" : ""} ${category ? "AND category = ?" : ""}
+      ${own && auth.scope !== auth.account.scopeId ? "AND by_id = ?" : ""}`)
+    .bind(auth.scope, type, ...(bounds || []), ...(category ? [category] : []),
+      ...(own && auth.scope !== auth.account.scopeId ? [auth.account.username] : [])).first();
+  const value = (Number(result.cents) / 100).toFixed(2);
+  return zh ? `${own ? "你的" : ""}${zh[1] || "全部时间"}${zh[2] || ""}${type === "income" ? "收入" : "支出"} ¥${value}，共 ${result.count} 笔。`
+    : `You spent ¥${value} across ${result.count} transactions${en[1] ? " on " + en[1] : ""}${en[2] ? " " + en[2] : ""}.`;
+}
+async function runLedgerQuery(db, auth, query, today, input) {
+  const bounds = ledgerBounds(query, today);
+  const self = query.member === "self" && auth.scope !== auth.account.scopeId;
+  const { results } = await db.prepare(`SELECT COALESCE(type,'expense') AS kind, COUNT(*) AS count,
+    COALESCE(SUM(ROUND(amount * 100)), 0) AS cents FROM expenses
+    WHERE scope = ? AND deleted_at IS NULL
+    ${bounds ? "AND date BETWEEN ? AND ?" : ""}
+    ${query.type !== "both" ? "AND COALESCE(type,'expense') = ?" : ""}
+    ${query.category ? "AND category = ?" : ""}
+    ${self ? "AND by_id = ?" : ""}
+    GROUP BY COALESCE(type,'expense')`).bind(auth.scope, ...(bounds || []),
+      ...(query.type !== "both" ? [query.type] : []), ...(query.category ? [query.category] : []),
+      ...(self ? [auth.account.username] : [])).all();
+  const zh = /[\u4e00-\u9fff]/.test(input);
+  const labels = { today: "今天", yesterday: "昨天", this_week: "本周", last_week: "上周", this_month: "本月", last_month: "上月", all_time: "全部时间" };
+  const category = Object.entries(QUERY_CATEGORIES).find(([, key]) => key === query.category)?.[0] || query.category;
+  const range = bounds ? bounds[0] === bounds[1] ? bounds[0] : bounds.join(" ~ ") : "";
+  const title = zh
+    ? [self ? "你的" : "", labels[query.period] || range, category].filter(Boolean).join(" ")
+    : [self ? "Your" : "", range || "All time", query.category].filter(Boolean).join(" · ");
+  return title + " · " + (query.type === "both" ? ["expense", "income"] : [query.type]).map(kind => {
+    const row = results.find(result => result.kind === kind);
+    const amount = (Number(row?.cents || 0) / 100).toFixed(2);
+    return zh ? `${kind === "income" ? "收入" : "支出"} ¥${amount}，共 ${row?.count || 0} 笔`
+      : `${kind === "income" ? "Income" : "Spending"} ¥${amount} across ${row?.count || 0} transactions`;
+  }).join(zh ? "；" : "; ") + (zh ? "。" : ".");
+}
 function getQueryPrompt(userQuestion, expenses) {
-  const total = expenses.reduce((sum, e) => sum + e.amount, 0);
-  const byCategory = expenses.reduce((acc, e) => {
-    acc[e.category] = (acc[e.category] || 0) + e.amount;
-    return acc;
-  }, {});
-  return `You are a friendly financial assistant answering a user's question about their expenses.
-
-USER QUESTION: "${userQuestion}"
-
-EXPENSES DATA:
-- Total expenses: ${expenses.length}
-- Total amount: ¥${total.toFixed(2)}
-- By category: ${JSON.stringify(byCategory)}
-- Recent expenses: ${JSON.stringify(expenses.slice(-5))}
-
-ANSWER NATURALLY:
-- Be conversational and friendly
-- Give specific numbers
-- Keep answer brief (2-3 sentences max)
-- If asking about specific category, focus on that
-- Reply in the SAME language the user used (Chinese question → Chinese answer)
-
-EXAMPLES:
-
-Q: "How much on food?"
-A: "You've spent ¥287 on Food & Dining so far. That's across 12 transactions."
-
-Q: "What's my total?"
-A: "Your total spending is ¥1,245 this month."
-
-Q: "Show me coffee expenses"
-A: "You've spent ¥65 on coffee across 8 visits. Average is about ¥8 per trip."
-
-Q: "我这个月花了多少钱"
-A: "这个月你总共花了 1,245 元，其中餐饮类最多。"
-
-Q: "吃饭花了多少"
-A: "餐饮方面到目前为止花了 287 元，共 12 笔。"
-
-Respond naturally in 1-2 sentences.`;
+  const byMonth = {};
+  for (const entry of expenses) {
+    const month = entry.date.slice(0, 7);
+    const group = byMonth[month] ??= { income: 0, expense: 0, categories: {} };
+    const cents = Math.round(entry.amount * 100);
+    if (entry.type === "income") {
+      group.income += cents;
+    } else {
+      group.expense += cents;
+      group.categories[entry.category] = (group.categories[entry.category] || 0) + cents;
+    }
+  }
+  return `Answer the user's ledger question briefly, in their language. Use only the supplied facts.
+Amounts are in cents. Distinguish income and spending. Say when there is insufficient detail.
+Current local date: ${toTodayStr()}
+Monthly totals: ${JSON.stringify(byMonth)}
+USER QUESTION: ${JSON.stringify(userQuestion)}`;
 }
 const QUERY_SYSTEM_MESSAGE = "You are a helpful financial assistant providing brief, friendly answers about expenses.";
 const QUERY_CONFIG = {
@@ -1905,33 +1791,21 @@ async function queryExpenses(AI, question, expenses) {
   return fallbackQueryResponse(question, expenses);
 }
 function fallbackQueryResponse(question, expenses) {
-  if (expenses.length === 0) {
-    return /(花了|多少钱|支出|查|汇总)/.test(question) ? "你还没有记账记录！试着说「我花了 50 块买咖啡」开始记账吧。" : "You haven't logged any expenses yet! Start by saying 'I spent ¥50 on something'.";
-  }
-  const total = expenses.reduce((sum, e) => sum + e.amount, 0);
-  const count = expenses.length;
-  const lower = question.toLowerCase();
-  const isChinese = /(花了|多少钱|支出|查|汇总|总共)/.test(question);
-  if (lower.includes("total") || /(总共|汇总|一共)/.test(question)) {
-    return isChinese ? `你目前共有 ${count} 笔记录，总计 ¥${total.toFixed(2)}。` : `Your total spending is ¥${total.toFixed(2)} across ${count} expenses.`;
-  }
-  if (lower.includes("food") || /(吃|饭|餐饮)/.test(question)) {
-    const food = expenses.filter((e) => e.category === "Food & Dining");
-    const foodTotal = food.reduce((sum, e) => sum + e.amount, 0);
-    return isChinese ? `餐饮方面你花了 ¥${foodTotal.toFixed(2)}。` : `You've spent ¥${foodTotal.toFixed(2)} on Food & Dining.`;
-  }
-  return isChinese ? `你共有 ${count} 笔记录，总计 ¥${total.toFixed(2)}。` : `You have ${count} expenses totaling ¥${total.toFixed(2)}.`;
+  const period = queryPeriod(question, toTodayStr());
+  const income = /收入|income/i.test(question);
+  const chinese = /[\u4e00-\u9fff]/.test(question);
+  const category = Object.keys(QUERY_CATEGORIES).find(key => question.includes(key));
+  const selected = expenses.filter(entry => (!period || entry.date.startsWith(period)) &&
+    (entry.type === "income") === income && (!category || entry.category === QUERY_CATEGORIES[category]));
+  const total = selected.reduce((sum, entry) => sum + Math.round(entry.amount * 100), 0) / 100;
+  return chinese ? `${period || "全部时间"}${category || ""}${income ? "收入" : "支出"} ¥${total.toFixed(2)}，共 ${selected.length} 笔。`
+    : `${period || "All time"}: ¥${total.toFixed(2)} across ${selected.length} ${income ? "income" : "expense"} records.`;
 }
 function getDeletePrompt(userInput, expenses) {
   const recentExpenses = expenses.slice(-10).map(
     (e, idx) => `${idx + 1}. ¥${e.amount} - ${e.merchant} (${e.category}) on ${e.date}`
   ).join("\n");
   return `User wants to delete an expense. Identify which one.
-
-USER SAID: "${userInput}"
-
-RECENT EXPENSES:
-${recentExpenses}
 
 RULES:
 - Match by merchant name (e.g., "pizza" → expense with merchant "Pizza")
@@ -1953,7 +1827,12 @@ If can't determine which expense:
   "expenseIndex": null,
   "confidence": 0,
   "message": "Which expense do you want to delete? I found multiple."
-}`;
+}
+
+RECENT EXPENSES:
+${recentExpenses}
+
+USER SAID: ${JSON.stringify(userInput)}`;
 }
 const DELETE_SYSTEM_MESSAGE = "You help identify which expense to delete based on user description.";
 const DELETE_CONFIG = {
@@ -2070,7 +1949,7 @@ const SYSTEM_MESSAGE = "你是一个家庭记账分析师。根据用户给出�
 function round2(n) {
   return Math.round(n * 100) / 100;
 }
-async function generateMonthlyReport(AI, month, expenses) {
+async function generateMonthlyReport(AI, month, expenses, cache = () => {}) {
   const [y, m] = month.split("-").map(Number);
   const prevDate = new Date(y, m - 2, 1);
   const prevKey = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, "0")}`;
@@ -2111,6 +1990,7 @@ async function generateMonthlyReport(AI, month, expenses) {
     incomeSources: top(incomeBySource, 5).map(([name, v]) => ({ name, amount: round2(v) }))
   };
   if (!AI || inMonth.length === 0) {
+    if (inMonth.length === 0) cache();
     return fallbackReport(month, data);
   }
   try {
@@ -2129,7 +2009,7 @@ ${JSON.stringify(data)}` }
       }
     );
     const text = stripThinking(extractAiText(response));
-    if (text) return text.trim();
+    if (text) { cache(); return text.trim(); }
   } catch {
   }
   return fallbackReport(month, data);
@@ -2244,8 +2124,7 @@ ${JSON.stringify(data)}` }
   return parts.join("");
 }
 function detectAnomalies(expenses, budgets) {
-  const now = /* @__PURE__ */ new Date();
-  const today = now.toISOString().slice(0, 10);
+  const today = toTodayStr();
   const month = today.slice(0, 7);
   const inMonth = expenses.filter((e) => e.date?.slice(0, 7) === month && e.type !== "income");
   const monthSpend = inMonth.reduce((s, e) => s + e.amount, 0);
@@ -2260,7 +2139,7 @@ function detectAnomalies(expenses, budgets) {
       hints.push(`🔔 ${month} ${label} 已用 ${(spent / b.amount * 100).toFixed(0)}%（¥${spent.toFixed(0)} / ¥${b.amount.toFixed(0)}），接近上限`);
     }
   }
-  const dayOfMonth = now.getDate();
+  const dayOfMonth = Number(today.slice(-2));
   const avgDaily = monthSpend / Math.max(dayOfMonth, 1);
   const bigOnes = inMonth.filter((e) => e.amount > 500 && e.amount > avgDaily * 3);
   if (bigOnes.length > 0) {
@@ -2467,13 +2346,17 @@ function dedupHashOf(scope, e) {
   const merchant = (e.merchant || e.description || "").trim().toLowerCase().slice(0, 30);
   return `${scope}|${amountKey(e.amount)}|${merchant}|${e.date}`;
 }
-async function d1AddExpense(db, scope, e, protectDeleted = false) {
+function commandExpenseLookup(db, scope, key) {
+  return db.prepare("SELECT * FROM expenses WHERE scope=? AND idempotency_key=? ORDER BY deleted_at IS NULL DESC LIMIT 1")
+    .bind(scope, key);
+}
+async function d1AddExpense(db, scope, e, protectDeleted = false, receipt) {
   const hash = e.dedupHash || dedupHashOf(scope, e);
   const sql = `INSERT ${e.idempotencyKey ? "OR IGNORE " : ""}INTO expenses
     (id, scope, amount, category, merchant, description, date, created_at, type, by, by_id, parsed_by,
      idempotency_key, account_id, paid_by, split_with, dedup_hash)
     ${protectDeleted && e.idempotencyKey ? "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM expenses WHERE scope = ? AND idempotency_key = ? AND deleted_at IS NOT NULL)" : "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"}`;
-  const res = await db.prepare(sql).bind(
+  const insert = db.prepare(sql).bind(
     e.id,
     scope,
     e.amount,
@@ -2492,12 +2375,21 @@ async function d1AddExpense(db, scope, e, protectDeleted = false) {
     e.splitWith ?? null,
     hash,
     ...(protectDeleted && e.idempotencyKey ? [scope, e.idempotencyKey] : [])
-  ).run();
+  );
+  const expense = { ...e, dedupHash: hash };
+  let res;
+  if (receipt) {
+    const [inserted, finished, reply] = await db.batch([insert, ...receipt.prepare(expense)]);
+    res = inserted;
+    if (finished.meta.changes) receipt.committed(Boolean(reply?.meta.changes));
+  } else {
+    res = await insert.run();
+  }
   if (e.idempotencyKey && (res.meta.changes || 0) === 0) {
     const existing = await db.prepare("SELECT * FROM expenses WHERE scope = ? AND idempotency_key = ? AND deleted_at IS NULL").bind(scope, e.idempotencyKey).first();
     return existing ? rowToExpense(existing) : null;
   }
-  return { ...e, dedupHash: hash };
+  return expense;
 }
 async function d1FindDuplicate(db, scope, e) {
   const hash = dedupHashOf(scope, e);
@@ -2516,9 +2408,9 @@ async function d1SoftDeleteMany(db, scope, ids) {
   if (ids.length === 0) return 0;
   const now = Date.now();
   let changed = 0;
-  const stmt = db.prepare("UPDATE expenses SET deleted_at = ? WHERE scope = ? AND id = ? AND deleted_at IS NULL");
+  const stmt = db.prepare("UPDATE expenses SET deleted_at = ? WHERE scope = ? AND id = ? AND deleted_at IS NULL RETURNING id");
   const results = await db.batch(ids.map((id) => stmt.bind(now, scope, id)));
-  for (const r of results) changed += r.meta.changes || 0;
+  for (const r of results) changed += r.results.length;
   return changed;
 }
 async function d1GetRecycleBin(db, scope) {
@@ -2541,7 +2433,7 @@ async function d1GetExpenseById(db, scope, expenseId) {
   const row = await db.prepare("SELECT * FROM expenses WHERE scope = ? AND id = ?").bind(scope, expenseId).first();
   return row ? rowToExpense(row) : null;
 }
-async function d1UpdateExpense(db, scope, expenseId, patch) {
+async function d1UpdateExpense(db, scope, expenseId, patch, activeOnly = false) {
   const sets = [];
   const vals = [];
   const push = (col, v) => {
@@ -2559,11 +2451,12 @@ async function d1UpdateExpense(db, scope, expenseId, patch) {
   if (patch.splitWith !== void 0) push("split_with", patch.splitWith || null);
   if (sets.length === 0) return null;
   const before = await db.prepare("SELECT * FROM expenses WHERE scope = ? AND id = ?").bind(scope, expenseId).first();
-  if (!before) return null;
+  if (!before || (activeOnly && before.deleted_at !== null)) return null;
   const merged = { ...rowToExpense(before), ...patch };
   push("dedup_hash", dedupHashOf(scope, merged));
   vals.push(scope, expenseId);
-  await db.prepare(`UPDATE expenses SET ${sets.join(", ")} WHERE scope = ? AND id = ?`).bind(...vals).run();
+  const result = await db.prepare(`UPDATE expenses SET ${sets.join(", ")} WHERE scope = ? AND id = ?${activeOnly ? " AND deleted_at IS NULL" : ""}`).bind(...vals).run();
+  if (activeOnly && !result.meta.changes) return null;
   const after = await db.prepare("SELECT * FROM expenses WHERE scope = ? AND id = ?").bind(scope, expenseId).first();
   return after ? rowToExpense(after) : rowToExpense(before);
 }
@@ -2583,11 +2476,11 @@ async function d1BatchUpdateExpenses(db, scope, ids, patch) {
     cols.push("account_id = ?");
     vals.push(patch.accountId || null);
   }
-  const sql = `UPDATE expenses SET ${cols.join(", ")} WHERE scope = ? AND id = ? AND deleted_at IS NULL`;
+  const sql = `UPDATE expenses SET ${cols.join(", ")} WHERE scope = ? AND id = ? AND deleted_at IS NULL RETURNING id`;
   const stmt = db.prepare(sql);
   const results = await db.batch(ids.map((id) => stmt.bind(...vals, scope, id)));
   let changed = 0;
-  for (const r of results) changed += r.meta.changes || 0;
+  for (const r of results) changed += r.results.length;
   return changed;
 }
 async function d1ImportExpenses(db, scope, list) {
@@ -2603,27 +2496,30 @@ async function d1ImportExpenses(db, scope, list) {
   }
   return added;
 }
-async function d1MonthlyStats(db, scope, month) {
-  const [totals, byCat] = await Promise.all([
-    db.prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN type = 'expense' THEN amount END), 0) AS expense,
-         COALESCE(SUM(CASE WHEN type = 'income' THEN amount END), 0) AS income
-       FROM expenses WHERE scope = ? AND date LIKE ? AND deleted_at IS NULL`
-    ).bind(scope, `${month}%`).first(),
-    db.prepare(
-      `SELECT category, SUM(amount) AS total FROM expenses
-       WHERE scope = ? AND date LIKE ? AND type = 'expense' AND deleted_at IS NULL
-       GROUP BY category ORDER BY total DESC`
-    ).bind(scope, `${month}%`).all()
-  ]);
-  const byCategory = {};
-  for (const row of byCat.results || []) byCategory[row.category] = Number(row.total);
-  return {
-    expense: Number(totals?.expense || 0),
-    income: Number(totals?.income || 0),
-    byCategory
-  };
+function monthlyMemberFilter(member) {
+  return member === "all" ? "" : "AND (by_id = ? OR (by_id IS NULL AND by = ?))";
+}
+async function d1MonthlyStats(db, scope, month, member = "all") {
+  return monthlySnapshot(db, scope, month, member, "stats-v1", async cache => {
+    const { results } = await db.prepare(`SELECT COALESCE(type,'expense') AS type, category,
+      SUM(ROUND(amount * 100)) AS cents, COUNT(*) AS count FROM expenses
+      WHERE scope=? AND deleted_at IS NULL AND date BETWEEN ? AND ? ${monthlyMemberFilter(member)}
+      GROUP BY COALESCE(type,'expense'), category ORDER BY cents DESC`)
+      .bind(scope, month + "-01", month + "-31", ...(member === "all" ? [] : [member, member])).all();
+    let expense = 0, income = 0, count = 0;
+    const byCategory = Object.create(null);
+    for (const row of results) {
+      count += row.count;
+      if (row.type === "income") income += row.cents;
+      else {
+        expense += row.cents;
+        byCategory[row.category] = row.cents / 100;
+      }
+    }
+    cache();
+    return { expense: expense / 100, income: income / 100,
+      balance: (income - expense) / 100, count, byCategory };
+  });
 }
 function rowToBudget(r) {
   const b = {
@@ -3278,6 +3174,8 @@ async function runFullDoBackup(env, trigger) {
   let scopes = 0;
   let keys = 0;
   let bytes = 0;
+  let changed = 0;
+  let changedBytes = 0;
   try {
     const registry = env.USER_REGISTRY.get(env.USER_REGISTRY.idFromName("global"));
     const dump = await registry.dumpStorageForBackup();
@@ -3285,17 +3183,36 @@ async function runFullDoBackup(env, trigger) {
     scopes += 1;
     keys += written.keys;
     bytes += written.bytes;
+    changed += written.changed;
+    changedBytes += written.changedBytes;
   } catch (err) {
     errors.push(`UserRegistry: ${String(err)}`);
   }
   for (const scope of await collectBackupScopes(env)) {
     try {
       const stub = env.FINANCE_MEMORY.get(env.FINANCE_MEMORY.idFromName(scope));
-      const dump = await stub.dumpStorageForBackup();
+      let parts;
+      if (trigger === "cron" && env.APP_STORAGE_MODE === "d1") {
+        const { results } = await env.DB.prepare(`SELECT wanted.component,
+          COALESCE(source.revision,0) AS revision, saved.revision AS previous
+          FROM (SELECT 'expenses' AS component UNION ALL SELECT 'chat' UNION ALL SELECT 'metadata') AS wanted
+          LEFT JOIN ledger_component_revisions source ON source.scope=?1 AND source.component=wanted.component
+          LEFT JOIN ledger_backup_checkpoints saved ON saved.scope=?1 AND saved.component=wanted.component`).bind(scope).all();
+        parts = results.filter(row => row.revision !== row.previous);
+        if (!parts.length) continue;
+      }
+      const dump = parts ? await stub.dumpStorageForBackup(parts.map(row => row.component)) : await stub.dumpStorageForBackup();
       const written = await writeDoStorageBackup(env.DB, "FinanceMemory", scope, dump);
+      if (parts) {
+        const checkpoint = env.DB.prepare(`INSERT INTO ledger_backup_checkpoints(scope,component,revision) VALUES (?,?,?)
+          ON CONFLICT(scope,component) DO UPDATE SET revision=excluded.revision`);
+        await env.DB.batch(parts.map(row => checkpoint.bind(scope, row.component, row.revision)));
+      }
       scopes += 1;
       keys += written.keys;
       bytes += written.bytes;
+      changed += written.changed;
+      changedBytes += written.changedBytes;
     } catch (err) {
       errors.push(`FinanceMemory/${scope}: ${String(err)}`);
     }
@@ -3306,6 +3223,8 @@ async function runFullDoBackup(env, trigger) {
     scopes,
     keys,
     bytes,
+    changed,
+    changedBytes,
     errors
   };
   try {
@@ -3443,7 +3362,7 @@ app.post("/api/expense-natural", async (c) => {
     if (!input || typeof input !== "string" || input.trim().length === 0) {
       return c.json({ success: false, error: "input required" }, 400);
     }
-    const aiResult = await processExpenseInput(c.env.AI, input, memberName);
+    const aiResult = await processExpenseInput(c.env.AI, input);
     if (!aiResult.success) {
       return c.json({
         success: false,
@@ -3603,6 +3522,25 @@ app.get("/api/expenses/:userId", async (c) => {
   try {
     const auth = await requireScopeAccess(c, c.req.param("userId"));
     if (!auth.ok) return auth.response;
+    const changedId = c.req.query("id");
+    if (changedId) {
+      if (changedId.length > 120) return c.json({ success: false, error: "Invalid record ID" }, 400);
+      const expense = await d1GetExpenseById(c.env.DB, auth.scope, changedId);
+      return c.json({ success: true, expense: expense?.deletedAt === undefined ? expense : null });
+    }
+    const month = c.req.query("month");
+    if (month !== undefined) {
+      const member = c.req.query("member") || "all";
+      const category = c.req.query("category");
+      if (!validMonth(month) || member.length > 100 || !category || category.length > 100) {
+        return c.json({ success: false, error: "Invalid monthly expense filter" }, 400);
+      }
+      const { results } = await c.env.DB.prepare(`SELECT * FROM expenses WHERE scope=? AND deleted_at IS NULL
+        AND date BETWEEN ? AND ? AND category=? AND COALESCE(type,'expense')='expense'
+        ${monthlyMemberFilter(member)} ORDER BY date DESC, created_at DESC`)
+        .bind(auth.scope, month + "-01", month + "-31", category, ...(member === "all" ? [] : [member, member])).all();
+      return c.json({ success: true, expenses: results.map(rowToExpense) });
+    }
     const expenses = await getExpensesWithMigration(c.env, auth.scope);
     return c.json({ success: true, expenses, count: expenses.length });
   } catch (err) {
@@ -3743,6 +3681,23 @@ app.patch("/api/expenses/:userId/:expenseId", async (c) => {
     return c.json({ success: false, error: String(err) }, 500);
   }
 });
+async function getChatPage(env, scope, before, limit, beforeId) {
+  if (env.APP_STORAGE_MODE === "d1") return d1GetChatPage(env.DB, scope, before, limit, beforeId);
+  const history = await env.FINANCE_MEMORY.get(env.FINANCE_MEMORY.idFromName(scope)).getChatMessages();
+  const messages = Number.isFinite(before) ? history.filter(message => message.timestamp < before ||
+    (beforeId && message.timestamp === before && message.id < beforeId)) : history;
+  return { messages: messages.slice(-limit), hasMore: messages.length > limit };
+}
+app.get("/api/sync-version", async c => {
+  const auth = await requireCachedCommandAccess(c, c.req.query("scope"));
+  if (!auth.ok) return auth.response;
+  const change = await c.env.DB.prepare(`SELECT
+    (SELECT id FROM audit_log WHERE scope = ?1 ORDER BY created_at DESC, id DESC LIMIT 1) AS auditVersion,
+    COALESCE((SELECT revision FROM ledger_component_revisions WHERE scope=?1 AND component='expenses'),0) AS expenseVersion,
+    COALESCE((SELECT revision FROM ledger_component_revisions WHERE scope=?1 AND component='chat'),0) AS chatVersion`)
+    .bind(auth.scope).first();
+  return c.json({ success: true, ...change, version: await sha256Hex(JSON.stringify(change)) }, 200, { "Cache-Control": "no-store" });
+});
 app.get("/api/bootstrap", async (c) => {
   try {
     const registry = registryStub(c);
@@ -3751,12 +3706,21 @@ app.get("/api/bootstrap", async (c) => {
     const famRes = await registry.listFamilyMembers(account.username);
     const scope = famRes.ok && famRes.family ? famRes.family.scopeId : account.scopeId;
     const limit = Math.min(Math.max(Number(c.req.query("limit") || 20), 1), 100);
-    const [expenses, allMessages] = await Promise.all([
-      d1GetExpenses(c.env.DB, scope),
-      c.env.FINANCE_MEMORY.get(c.env.FINANCE_MEMORY.idFromName(scope)).getChatMessages()
+    const wanted = c.req.query("expenseScope") === scope ? c.req.query("expenseVersion") : undefined;
+    const expectedVersion = wanted !== undefined && /^\d+$/.test(wanted) ? Number(wanted) : -1;
+    const revision = "COALESCE((SELECT revision FROM ledger_component_revisions WHERE scope=?1 AND component='expenses'),0)";
+    const [[revisions, expenseRows], chat] = await Promise.all([
+      c.env.DB.batch([
+        c.env.DB.prepare(`SELECT ${revision} AS expenseVersion,
+          COALESCE((SELECT revision FROM ledger_component_revisions WHERE scope=?1 AND component='chat'),0) AS chatVersion`).bind(scope),
+        c.env.DB.prepare(`SELECT * FROM expenses WHERE scope=?1 AND deleted_at IS NULL AND ${revision} <> ?2
+          ORDER BY date ASC, created_at ASC`).bind(scope, expectedVersion),
+      ]),
+      getChatPage(c.env, scope, null, limit),
+      warmCommandAccess(c, account, famRes.ok ? famRes.family : null)
     ]);
-    const hasMore = allMessages.length > limit;
-    const messages = hasMore ? allMessages.slice(-limit) : allMessages;
+    const versions = revisions.results[0];
+    const expenseUnchanged = expectedVersion === versions.expenseVersion;
     return c.json({
       success: true,
       account: {
@@ -3771,8 +3735,9 @@ app.get("/api/bootstrap", async (c) => {
         isOwner: famRes.family.ownerUsername === account.username.toLowerCase()
       } : null,
       members: famRes.ok ? famRes.members ?? [] : [],
-      expenses,
-      chat: { messages, hasMore }
+      ...versions,
+      ...(expenseUnchanged ? { expenseUnchanged } : { expenses: expenseRows.results.map(rowToExpense) }),
+      chat
     });
   } catch (err) {
     return c.json({ success: false, error: String(err) }, 500);
@@ -3785,35 +3750,53 @@ app.get("/api/chat/:userId", async (c) => {
     const beforeParam = c.req.query("before");
     const before = beforeParam ? Number(beforeParam) : null;
     const limit = Math.min(Math.max(Number(c.req.query("limit") || 20), 1), 100);
-    const id = c.env.FINANCE_MEMORY.idFromName(auth.scope);
-    const stub = c.env.FINANCE_MEMORY.get(id);
-    let messages = await stub.getChatMessages();
-    let hasMore = false;
-    if (before !== null && Number.isFinite(before)) {
-      const older = messages.filter((m) => m.timestamp < before);
-      hasMore = older.length > limit;
-      messages = hasMore ? older.slice(-limit) : older;
-    } else {
-      hasMore = messages.length > limit;
-      if (hasMore) messages = messages.slice(-limit);
-    }
-    return c.json({ success: true, messages, count: messages.length, hasMore });
+    const chat = await getChatPage(c.env, auth.scope, before, limit, c.req.query("beforeId"));
+    return c.json({ success: true, ...chat, count: chat.messages.length });
   } catch (err) {
     return c.json({ error: String(err) }, 500);
   }
 });
-async function saveVersionedChat(c, auth, body) {
+function chatEntryResults(value) {
+  if (!Array.isArray(value)) return undefined;
+  return value.slice(0, 8).filter(entry => entry && typeof entry.merchant === "string" &&
+    typeof entry.amount === "number" && Number.isFinite(entry.amount)).map(entry => ({
+      merchant: entry.merchant.slice(0, 100), amount: entry.amount, saved: entry.saved === true,
+    }));
+}
+async function saveVersionedChat(c, auth, body, firstSend = false) {
   if (typeof body.requestId !== "string" || body.requestId.length < 8 || body.requestId.length > 100 || typeof body.content !== "string" || !body.content.trim() || body.content.length > 20000 || !Number.isSafeInteger(body.attemptNo) || body.attemptNo < 1 || body.attemptNo > 1000000) return c.json({success:false,error:"Invalid message"},400);
   const db=c.env.DB, scope=auth.scope;
   const userId=body.role === "user" ? body.id : body.replyTo;
   if (typeof userId !== "string" || userId.length < 8 || userId.length > 100) return c.json({success:false,error:"Invalid message ID"},400);
-  const stored=await db.prepare("SELECT record_json FROM app_chat_messages WHERE scope=? AND id=?").bind(scope,userId).first();
-  const original=stored ? JSON.parse(stored.record_json) : null;
+  const key = "chat-attempt:" + userId;
+  if (firstSend && body.role === "user" && body.attemptNo === 1) {
+    const saveId = crypto.randomUUID();
+    const state = { requestId: body.requestId, attemptNo: 1, replyId: "reply:" + userId,
+      username: auth.account.username, legacy: false, saveId };
+    const message = { id: userId, role: "user", content: body.content, timestamp: body.timestamp || Date.now(),
+      by: auth.account.displayName, byId: auth.account.username, clientMutationId: userId,
+      attemptNo: 1, requestId: body.requestId, legacyCommand: false, scopeId: scope };
+    const results = await db.batch([
+      db.prepare(`INSERT INTO app_scope_metadata(scope,key,value_json)
+        SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM app_chat_messages WHERE scope=? AND id=?)
+        ON CONFLICT(scope,key) DO NOTHING`)
+        .bind(scope, key, JSON.stringify(state), scope, userId),
+      db.prepare(`INSERT INTO app_chat_messages(scope,id,timestamp,record_json)
+        SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.saveId')=?)`)
+        .bind(scope, userId, message.timestamp, JSON.stringify(message), scope, key, saveId),
+    ]);
+    if (results[1].meta.changes) return c.json({ success: true, message, legacyResend: false });
+    // A replay, collision or existing legacy record uses the original ownership and version checks.
+  }
+  const snapshot = await db.prepare(`SELECT
+    (SELECT record_json FROM app_chat_messages WHERE scope=? AND id=?) AS record_json,
+    (SELECT value_json FROM app_scope_metadata WHERE scope=? AND key=?) AS value_json`)
+    .bind(scope, userId, scope, key).first();
+  const originalJson = snapshot?.record_json ?? null;
+  const original = originalJson === null ? null : JSON.parse(originalJson);
   const owns=original && original.role === "user" && (original.byId === auth.account.username || (!original.byId && scope === auth.account.scopeId));
   if (original && !owns) return c.json({success:false,error:"Not your message"},403);
-  const key="chat-attempt:"+userId;
-  const meta=await db.prepare("SELECT value_json FROM app_scope_metadata WHERE scope=? AND key=?").bind(scope,key).first();
-  const previous=meta ? JSON.parse(meta.value_json) : null;
+  const previous = snapshot?.value_json ? JSON.parse(snapshot.value_json) : null;
   if (body.role === "user") {
     if (original && original.content !== body.content) return c.json({success:false,error:"Message content cannot change on resend"},409);
     let replaceReplyId=previous?.replyId, legacyReceipt;
@@ -3826,22 +3809,41 @@ async function saveVersionedChat(c, auth, body) {
       }
     }
     const legacy=original?.legacyCommand ?? Boolean(original && !original.clientMutationId);
-    const state={requestId:body.requestId,attemptNo:body.attemptNo,replyId:"reply:"+userId,replaceReplyId,username:auth.account.username,legacy,legacyReceipt:legacyReceipt || previous?.legacyReceipt};
-    const result=await db.prepare("INSERT INTO app_scope_metadata(scope,key,value_json) VALUES(?,?,?) ON CONFLICT(scope,key) DO UPDATE SET value_json=excluded.value_json WHERE json_extract(app_scope_metadata.value_json,'$.attemptNo') < ? OR json_extract(app_scope_metadata.value_json,'$.requestId') = ?").bind(scope,key,JSON.stringify(state),body.attemptNo,body.requestId).run();
-    if (!result.meta.changes) return c.json({success:false,error:"This attempt was superseded"},409);
-    const message={...(original || {}),id:userId,role:"user",content:body.content,timestamp:original?.timestamp || body.timestamp || Date.now(),by:original?.by || auth.account.displayName,byId:auth.account.username,clientMutationId:original?.clientMutationId || userId,attemptNo:body.attemptNo,requestId:body.requestId,legacyCommand:legacy,scopeId:scope};
-    const userStatement=db.prepare("INSERT INTO app_chat_messages(scope,id,timestamp,record_json) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.requestId')=?) ON CONFLICT(scope,id) DO UPDATE SET record_json=excluded.record_json").bind(scope,userId,message.timestamp,JSON.stringify(message),scope,key,body.requestId);
-    const statements=[userStatement];
-    if(replaceReplyId) {
-      statements.push(db.prepare("INSERT INTO app_scope_metadata(scope,key,value_json) SELECT scope,?,record_json FROM app_chat_messages WHERE scope=? AND id=? AND json_extract(record_json,'$.role')='ai' AND EXISTS(SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.requestId')=?) ON CONFLICT(scope,key) DO NOTHING").bind("superseded-chat:"+body.requestId,scope,replaceReplyId,scope,key,body.requestId));
-      statements.push(db.prepare("DELETE FROM app_chat_messages WHERE scope=? AND id=? AND json_extract(record_json,'$.role')='ai' AND EXISTS(SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.requestId')=?)").bind(scope,replaceReplyId,scope,key,body.requestId));
+    const saveId = crypto.randomUUID();
+    const state = { requestId: body.requestId, attemptNo: body.attemptNo, replyId: "reply:" + userId,
+      replaceReplyId, username: auth.account.username, legacy, legacyReceipt: legacyReceipt || previous?.legacyReceipt, saveId };
+    const attemptStatement = db.prepare(`INSERT INTO app_scope_metadata(scope,key,value_json)
+      SELECT ?,?,? WHERE (SELECT record_json FROM app_chat_messages WHERE scope=? AND id=?) IS ?
+      ON CONFLICT(scope,key) DO UPDATE SET value_json=excluded.value_json
+      WHERE json_extract(app_scope_metadata.value_json,'$.attemptNo') < ?
+         OR json_extract(app_scope_metadata.value_json,'$.requestId') = ?`)
+      .bind(scope, key, JSON.stringify(state), scope, userId, originalJson, body.attemptNo, body.requestId);
+    const message = { ...(original || {}), id: userId, role: "user", content: body.content,
+      timestamp: original?.timestamp || body.timestamp || Date.now(), by: original?.by || auth.account.displayName,
+      byId: auth.account.username, clientMutationId: original?.clientMutationId || userId,
+      attemptNo: body.attemptNo, requestId: body.requestId, legacyCommand: legacy, scopeId: scope };
+    // A failed conditional upsert leaves the batch's save ID absent, so none of
+    // the following statements can change the message or a previous reply.
+    const savedInBatch = "EXISTS(SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.saveId')=?)";
+    const guard = [scope, key, saveId];
+    const userStatement = db.prepare(`INSERT INTO app_chat_messages(scope,id,timestamp,record_json)
+      SELECT ?,?,?,? WHERE ${savedInBatch}
+      ON CONFLICT(scope,id) DO UPDATE SET record_json=excluded.record_json`)
+      .bind(scope, userId, message.timestamp, JSON.stringify(message), ...guard);
+    const statements = [attemptStatement, userStatement];
+    if (replaceReplyId) {
+      const replyFilter = `scope=? AND id=? AND json_extract(record_json,'$.role')='ai' AND ${savedInBatch}`;
+      statements.push(db.prepare(`INSERT INTO app_scope_metadata(scope,key,value_json)
+        SELECT scope,?,record_json FROM app_chat_messages WHERE ${replyFilter} ON CONFLICT(scope,key) DO NOTHING`)
+        .bind("superseded-chat:" + body.requestId, scope, replaceReplyId, ...guard));
+      statements.push(db.prepare(`DELETE FROM app_chat_messages WHERE ${replyFilter}`).bind(scope, replaceReplyId, ...guard));
     }
-    const written=await db.batch(statements);
-    if(!written[0].meta.changes)return c.json({success:false,error:"This attempt was superseded"},409);
+    const written = await db.batch(statements);
+    if (!written[1].meta.changes) return c.json({success:false,error:"This attempt was superseded"},409);
     return c.json({success:true,message,legacyResend:legacy,supersededReplyId:replaceReplyId});
   }
   if (!owns || previous?.username !== auth.account.username || previous?.requestId !== body.requestId || previous?.attemptNo !== body.attemptNo || body.id !== previous.replyId) return c.json({success:false,error:"This reply was superseded"},409);
-  const message={id:previous.replyId,role:"ai",content:body.content,timestamp:Number(original.timestamp)+0.1,updatedAt:Date.now(),replyTo:userId,requestId:body.requestId,attemptNo:body.attemptNo,byId:auth.account.username,parsedBy:body.parsedBy,expense:body.expense,scopeId:scope,needsReview:Boolean(body.needsReview)};
+  const message={id:previous.replyId,role:"ai",content:body.content,timestamp:Number(original.timestamp)+0.1,updatedAt:Date.now(),replyTo:userId,requestId:body.requestId,attemptNo:body.attemptNo,byId:auth.account.username,parsedBy:body.parsedBy,expense:body.expense,scopeId:scope,needsReview:Boolean(body.needsReview),pendingDraft:body.pendingDraft===true||undefined,entryResults:chatEntryResults(body.entryResults)};
   const statements=[];
   if (previous.replaceReplyId) {
     statements.push(db.prepare("INSERT INTO app_scope_metadata(scope,key,value_json) SELECT scope,?,record_json FROM app_chat_messages WHERE scope=? AND id=? AND EXISTS(SELECT 1 FROM app_scope_metadata WHERE scope=? AND key=? AND json_extract(value_json,'$.requestId')=?) ON CONFLICT(scope,key) DO NOTHING").bind("superseded-chat:"+body.requestId,scope,previous.replaceReplyId,scope,key,body.requestId));
@@ -3904,118 +3906,260 @@ app.delete("/api/chat/:userId", async (c) => {
     return c.json({ error: String(err) }, 500);
   }
 });
-async function handleVoiceCommand(c) {
+async function handleVoiceCommand(c, verifiedAccess, onParsed, command) {
   try {
     const body = await c.req.json();
     const { input, memberName, memberId } = body;
     if(typeof body.referenceDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(body.referenceDate) || !Number.isFinite(Date.parse(body.referenceDate+"T00:00:00Z")) || new Date(body.referenceDate+"T00:00:00Z").toISOString().slice(0,10)!==body.referenceDate)body.referenceDate=undefined;
-    const auth = await requireScopeAccess(c, body.userId);
+    const auth = verifiedAccess ?? await requireScopeAccess(c, body.userId);
     if (!auth.ok) return auth.response;
     const userId = auth.scope;
     if (!input) {
       return c.json({ success: false, error: "Missing input" }, 400);
     }
     if(typeof body.idempotencyKey === "string" && body.idempotencyKey.length>=8){
-      const row=await c.env.DB.prepare("SELECT * FROM expenses WHERE scope=? AND idempotency_key=? ORDER BY deleted_at IS NULL DESC LIMIT 1").bind(userId,body.idempotencyKey.slice(0,100)).first();
+      const row = command ? command.existingExpense : await commandExpenseLookup(c.env.DB, userId, body.idempotencyKey.slice(0, 100)).first();
       if(row){
-        if(row.description!==input)return c.json({success:false,error:"This command ID was already used"},409);
+        if(row.description!==input || (row.by_id && row.by_id !== memberId))return c.json({success:false,error:"This command ID was already used"},409);
         c.set("commandIntent",INTENTS.ADD_EXPENSE);
         if(row.deleted_at!==null)return c.json({success:true,message:"This entry was removed. Resending did not restore it."});
         return c.json({success:true,message:"This entry is already saved. No duplicate was added.",parsedBy:row.parsed_by,data:{expense:rowToExpense(row)}});
       }
     }
-    const intent = await classifyIntent(c.env.AI, input);
+    const today = body.referenceDate || toTodayStr();
+    const agentQueries = c.env.CHAT_AGENT_QUERIES === "1";
+    const summary = agentQueries || command?.agent ? null : await simpleLedgerQuery(c.env.DB, auth, input, today);
+    if (summary !== null) {
+      c.set("commandIntent", INTENTS.QUERY);
+      return c.json({ success: true, message: summary });
+    }
+    let rulesPromise;
+    if (command?.agent && !body.readOnlyResend && detectFastIntent(input) === INTENTS.ADD_EXPENSE) {
+      rulesPromise = d1GetRules(c.env.DB, userId);
+      void rulesPromise.catch(() => {});
+    }
+    let plan;
+    if (command?.agent && !body.readOnlyResend) {
+      try {
+        plan = await command.agent.plan(input, body.referenceDate || toTodayStr());
+      } catch {
+        return c.json({ success: false, safeToRetry: true, message: "这条消息未能解析，请补全记账信息或重试。" }, 422);
+      }
+      if (plan.action === "query_ledger") {
+        c.set("commandIntent", INTENTS.QUERY);
+        return c.json({ success: true, message: await runLedgerQuery(c.env.DB, auth, plan.query, today, input) });
+      }
+      if (plan.action === "cancel_draft") return c.json({ success: true, message: "已取消这笔待记账记录。" });
+      if (plan.action === "clarify") {
+        const message = plan.invalidAmount
+          ? `请提供「${plan.draft.merchant}」的有效金额，例如 52 或 52.50。也可以回复「取消」。`
+          : `「${plan.draft.merchant}」的金额是多少？`;
+        return c.json({ success: true, draft: { ...plan.draft, date: plan.draft.date || body.referenceDate || toTodayStr() }, message });
+      }
+      if (plan.action === "edit_latest") {
+        c.set("commandIntent", "EDIT_EXPENSE");
+        const denied = await requireWriteAccess(c, auth);
+        if (denied) return denied;
+        const candidates = await command.agent.resolveLatest();
+        const targets = plan.merchant
+          ? candidates.filter(entry => entry.merchant?.normalize("NFKC").toLowerCase() === plan.merchant.normalize("NFKC").toLowerCase())
+          : candidates;
+        if (targets.length !== 1) {
+          const options = candidates.map(entry => `${entry.merchant || entry.category} ¥${entry.amount.toFixed(2)}`).join("、");
+          return c.json({ success: true, message: options
+            ? `上一条记账有：${options}。请指定要修改的项目，例如「把上一笔晚饭改成 86」。`
+            : "找不到可以修改的上一笔，请在账本里选择要修改的记录。" });
+        }
+        const [target] = targets;
+        await command.beforeMutation;
+        const updated = await d1UpdateExpense(c.env.DB, userId, target.id, { amount: plan.amount }, true);
+        if (!updated) return c.json({ success: false, message: "这笔记录已不可用，请刷新账本。" }, 409);
+        const audit = auditAndBroadcast(c.env, userId, auth.account, {
+          action: "update", targetType: "expense", targetId: updated.id,
+          summary: `对话修改金额 ¥${target.amount.toFixed(2)} → ¥${updated.amount.toFixed(2)}`
+        }, { type: "expense-updated", by: auth.account.username, payload: { expenseId: updated.id } });
+        if (command.deferAudit) command.deferAudit(audit);
+        else await audit;
+        return c.json({ success: true, message: `已将「${updated.merchant || updated.category}」改为 ¥${updated.amount.toFixed(2)}。`, data: { expense: updated } });
+      }
+    }
+    if (!plan && agentQueries && !detectFastIntent(input) && !body.readOnlyResend) {
+      try {
+        const routed = await planChat(c.env.AI, input, today);
+        if (routed.action === "query_ledger") {
+          c.set("commandIntent", INTENTS.QUERY);
+          return c.json({ success: true, message: await runLedgerQuery(c.env.DB, auth, routed.query, today, input) });
+        }
+        if (routed.action === "legacy") plan = routed;
+        else if (routed.action === "record" || routed.action === "clarify") plan = { intent: INTENTS.ADD_EXPENSE };
+      } catch {
+        // Keep the existing classifier as a fallback for unsupported planner replies.
+      }
+    }
+    const intent = plan?.action === "record" ? INTENTS.ADD_EXPENSE : plan?.intent ?? await classifyIntent(c.env.AI, input);
     c.set("commandIntent", intent);
     if (body.readOnlyResend && ![INTENTS.QUERY, INTENTS.HELP].includes(intent)) return c.json({success: true, message: /[\u4e00-\u9fff]/.test(input) ? "这条旧消息没有安全的重试标识，请先检查记录，避免重复记账。" : "This older message has no safe retry ID. Check Activity before adding another entry."});
     if ([INTENTS.ADD_EXPENSE, INTENTS.DELETE_EXPENSE, INTENTS.MANAGE_SUBSCRIPTION].includes(intent)) {
       const denied = await requireWriteAccess(c, auth, intent === INTENTS.MANAGE_SUBSCRIPTION ? "manage" : "expense");
       if (denied) return denied;
     }
+    if (intent !== INTENTS.ADD_EXPENSE) await command?.beforeMutation;
     if (intent === INTENTS.ADD_EXPENSE) {
-      const aiResult = await processExpenseInput(c.env.AI, input, memberName,body.referenceDate);
-      if (!aiResult.success) {
+      rulesPromise ??= d1GetRules(c.env.DB, userId);
+      void rulesPromise.catch(() => {});
+      const agentEntries = plan?.action === "record" ? plan.entries : undefined;
+      const legacyEntry = agentEntries ? undefined : await processExpenseInput(c.env.AI, input, body.referenceDate);
+      if (legacyEntry && !legacyEntry.success) {
         return c.json({
           success: false,
           safeToRetry: true,
-          message: aiResult.timedOut ? "AI response took too long. Long press your message to resend." : /(花了|买|付|记账|记录|块|元)/.test(input) ? "没太听懂这笔记录，试试说「我花了 50 块买咖啡」" : "Sorry, I couldn't understand that expense. Try: 'I spent $50 on coffee'"
+          message: legacyEntry.timedOut ? "AI response took too long. Long press your message to resend." : /(花了|买|付|记账|记录|块|元)/.test(input) ? "没太听懂这笔记录，试试说「我花了 50 块买咖啡」" : "Sorry, I couldn't understand that expense. Try: 'I spent $50 on coffee'"
         }, 400);
       }
-      const rules = await d1GetRules(c.env.DB, userId);
-      let category = aiResult.category;
-      let ruleNote;
-      let matchedRuleIds = [];
-      if (rules.length > 0) {
-        const applied = applyRules(rules, {
+      const entries = agentEntries?.map(entry => ({
+        ...entry, parsedBy: "ai", message: `已记账：${entry.merchant} ¥${entry.amount.toFixed(2)}`
+      })) ?? [legacyEntry];
+      if (onParsed) {
+        try {
+          await onParsed({
+            amount: entries[0].amount,
+            merchant: entries[0].merchant,
+            ...(entries.length > 1 ? { count: entries.length } : {})
+          });
+        } catch {
+          // Losing the preview connection must not interrupt the financial command.
+        }
+      }
+      const [rules] = await Promise.all([rulesPromise, command?.beforeMutation]);
+      const saveEntry = async (aiResult, index) => {
+        let category = aiResult.category;
+        let ruleNote;
+        let matchedRuleIds = [];
+        if (rules.length > 0) {
+          const applied = applyRules(rules, {
+            merchant: aiResult.merchant,
+            description: input,
+            category: aiResult.category
+          });
+          category = applied.category;
+          ruleNote = applied.note;
+          matchedRuleIds = applied.matchedRuleIds;
+        }
+        const idemKey = typeof body.idempotencyKey === "string" && body.idempotencyKey.length >= 8 ? body.idempotencyKey.slice(0, 100) : void 0;
+        const expense = {
+          id: crypto.randomUUID(),
+          amount: aiResult.amount,
+          category,
           merchant: aiResult.merchant,
           description: input,
-          category: aiResult.category
-        });
-        category = applied.category;
-        ruleNote = applied.note;
-        matchedRuleIds = applied.matchedRuleIds;
-        if (matchedRuleIds.length > 0) {
-          await d1IncrementRuleHits(c.env.DB, userId, matchedRuleIds);
+          date: aiResult.date || body.referenceDate || toTodayStr(),
+          createdAt: Date.now(),
+          type: aiResult.type,
+          by: memberName,
+          byId: memberId,
+          parsedBy: aiResult.parsedBy,
+          idempotencyKey: idemKey && entries.length > 1 ? `agent:${idemKey}:${index}` : idemKey
+        };
+        if (!idemKey && !body.confirmDuplicate) {
+          const dup = await d1FindDuplicate(c.env.DB, userId, expense);
+          if (dup) {
+            return c.json({
+              success: false,
+              duplicate: true,
+              message: `疑似重复：${dup.date} 已有 ${dup.merchant || dup.category} ¥${dup.amount.toFixed(2)} 的记录，回复「确认」可强制入账`,
+              existing: { id: dup.id, date: dup.date, merchant: dup.merchant, amount: dup.amount, category: dup.category }
+            }, 409);
+          }
         }
-      }
-      const idemKey = typeof body.idempotencyKey === "string" && body.idempotencyKey.length >= 8 ? body.idempotencyKey.slice(0, 100) : void 0;
-      const expense = {
-        id: crypto.randomUUID(),
-        amount: aiResult.amount,
-        category,
-        merchant: aiResult.merchant,
-        description: input,
-        date: aiResult.date || body.referenceDate || toTodayStr(),
-        createdAt: Date.now(),
-        type: aiResult.type,
-        by: memberName,
-        byId: memberId,
-        parsedBy: aiResult.parsedBy,
-        idempotencyKey: idemKey
-      };
-      if (!idemKey && !body.confirmDuplicate) {
-        const dup = await d1FindDuplicate(c.env.DB, userId, expense);
-        if (dup) {
-          return c.json({
-            success: false,
-            duplicate: true,
-            message: `疑似重复：${dup.date} 已有 ${dup.merchant || dup.category} ¥${dup.amount.toFixed(2)} 的记录，回复「确认」可强制入账`,
-            existing: { id: dup.id, date: dup.date, merchant: dup.merchant, amount: dup.amount, category: dup.category }
-          }, 409);
-        }
-      }
-      try {
-        const saved = await d1AddExpense(c.env.DB, userId, expense, true);
-        if(!saved)return c.json({success:true,message:"This entry was removed. Resending did not restore it."});
-        const finalExpense = saved || expense;
-        const deduped = saved === null;
-        await auditAndBroadcast(
-          c.env,
-          userId,
-          auth.account,
-          {
-            action: "add",
-            targetType: "expense",
-            targetId: finalExpense.id,
-            summary: `对话记账 ${finalExpense.type === "income" ? "收入" : "支出"} ¥${finalExpense.amount.toFixed(2)}（${finalExpense.merchant || finalExpense.category}）${deduped ? "（幂等去重）" : ""}${ruleNote ? ` · ${ruleNote}` : ""}`
-          },
-          { type: "expense-added", by: auth.account.username }
-        );
         const datedMsg = aiResult.date && aiResult.date !== toTodayStr() ? `${aiResult.message}（记在 ${aiResult.date}）` : aiResult.message;
-        return c.json({
+        const resultBody = (saved, deduped) => ({
           success: true,
           message: datedMsg,
           parsedBy: aiResult.parsedBy,
           deduped,
-          data: { expense: finalExpense, explanation: aiResult.explanation }
+          data: { expense: saved, explanation: aiResult.explanation }
         });
-      } catch (err) {
-        console.error("❌ voice-command db error:", err);
-        return c.json({
-          success: false,
-          message: /(花了|买|付|记账|记录)/.test(input) ? "抱歉，保存这笔记录失败了。" : "Sorry, couldn't save your expense."
-        }, 500);
+        try {
+          // A multi-entry command needs one receipt for the whole set.
+          const receipt = entries.length === 1 && command?.prepareExpenseReceipt ? {
+            prepare: saved => command.prepareExpenseReceipt(saved.id, {
+              status: 200, body: { ...resultBody(saved, false), commandKind: INTENTS.ADD_EXPENSE }
+            }),
+            committed: command.expenseReceiptCommitted
+          } : undefined;
+          const saved = await d1AddExpense(c.env.DB, userId, expense, true, receipt);
+          if(!saved)return c.json({success:true,message:"This entry was removed. Resending did not restore it."});
+          if (saved.byId !== expense.byId || saved.description !== expense.description) {
+            return c.json({ success: false, message: "This command ID was already used" }, 409);
+          }
+          const finalExpense = saved;
+          const deduped = saved.id !== expense.id;
+          const audit = auditAndBroadcast(
+            c.env,
+            userId,
+            auth.account,
+            {
+              action: "add",
+              targetType: "expense",
+              targetId: finalExpense.id,
+              summary: `对话记账 ${finalExpense.type === "income" ? "收入" : "支出"} ¥${finalExpense.amount.toFixed(2)}（${finalExpense.merchant || finalExpense.category}）${deduped ? "（幂等去重）" : ""}${ruleNote ? ` · ${ruleNote}` : ""}`
+            },
+            { type: "expense-added", by: auth.account.username, payload: { expenseId: finalExpense.id } }
+          );
+          const ruleHits = !deduped && matchedRuleIds.length
+            ? d1IncrementRuleHits(c.env.DB, userId, matchedRuleIds).catch(() => console.warn("[rule-hits] update failed"))
+            : undefined;
+          const background = Promise.all([audit, ruleHits]);
+          if (command?.deferAudit) command.deferAudit(background);
+          else await background;
+          return c.json(resultBody(finalExpense, deduped));
+        } catch (err) {
+          console.error("❌ voice-command db error:", err);
+          return c.json({
+            success: false,
+            message: /(花了|买|付|记账|记录)/.test(input) ? "抱歉，保存这笔记录失败了。" : "Sorry, couldn't save your expense."
+          }, 500);
+        }
+      };
+      if (entries.length === 1) return saveEntry(entries[0], 0);
+      const results = [];
+      for (const [index, entry] of entries.entries()) {
+        try {
+          const result = await saveEntry(entry, index);
+          results.push(await result.json());
+        } catch {
+          results.push({ success: false });
+        }
       }
+      const expenses = results.flatMap(result => result.data?.expense ? [result.data.expense] : []);
+      const failed = entries.filter((_, index) => !results[index].data?.expense);
+      return c.json({
+        success: failed.length === 0,
+        needsReview: failed.length > 0,
+        message: failed.length
+          ? `已入账 ${expenses.length} 笔，${failed.map(item => item.merchant).join("、")} 未能确认，请先检查账本。`
+          : `已入账 ${expenses.length} 笔：${expenses.map(item => `${item.merchant} ¥${item.amount.toFixed(2)}`).join("、")}。`,
+        data: { expenses, entryResults: entries.map((entry, index) => ({
+          merchant: entry.merchant, amount: entry.amount, saved: Boolean(results[index].data?.expense)
+        })) }
+      });
     } else if (intent === INTENTS.QUERY) {
+      if (agentQueries && !plan) {
+        try {
+          const queryPlan = await planChat(c.env.AI, input, today);
+          if (queryPlan.action === "query_ledger") {
+            return c.json({ success: true, message: await runLedgerQuery(c.env.DB, auth, queryPlan.query, today, input) });
+          }
+          if (queryPlan.action !== "legacy" || queryPlan.intent !== "QUERY") {
+            return c.json({ success: false, safeToRetry: true, message: "请明确要查询的时间和收支类型。" }, 422);
+          }
+        } catch {
+          const fallback = await simpleLedgerQuery(c.env.DB, auth, input, today);
+          return fallback === null
+            ? c.json({ success: false, safeToRetry: true, message: "暂时无法解析查询，请稍后重试。" }, 503)
+            : c.json({ success: true, message: fallback });
+        }
+      }
       const expenses = await getExpensesWithMigration(c.env, userId);
       const answer = await queryExpenses(c.env.AI, input, expenses);
       return c.json({
@@ -4164,22 +4308,66 @@ async function handleVoiceCommand(c) {
   }
 }
 
-async function executeVoiceCommand(request, env) {
+async function executeVoiceCommand(request, env, verifiedAccess, onParsed, command) {
   const router = new Hono2();
   router.post("/command", async c => {
-    const response = await handleVoiceCommand(c);
+    const response = await handleVoiceCommand(c, verifiedAccess, onParsed, command);
     return c.json({...await response.json(), commandKind: c.get("commandIntent")}, response.status);
   });
   return router.fetch(request, env);
 }
+function commandReplyStatement(db, auth, user, result) {
+  const body = result.body;
+  const content = body.message || body.error || "请求未完成，请检查记录后重试";
+  if (typeof content !== "string") return;
+  const message = {
+    id: "reply:" + user.id, role: "ai", content: content.slice(0, 20000),
+    timestamp: Number(user.timestamp) + 0.1, updatedAt: Date.now(),
+    replyTo: user.id, requestId: user.requestId, attemptNo: user.attemptNo,
+    byId: auth.account.username, scopeId: auth.scope, parsedBy: body.parsedBy,
+    expense: body.data?.expense && { ...body.data.expense, explanation: body.data.explanation },
+    needsReview: Boolean(body.needsReview), pendingDraft: Boolean(body.draft), entryResults: chatEntryResults(body.data?.entryResults),
+  };
+  return db.prepare(`INSERT INTO app_chat_messages(scope,id,timestamp,record_json)
+    SELECT ?,?,?,? WHERE EXISTS (
+      SELECT 1 FROM app_scope_metadata
+      WHERE scope=? AND key=? AND json_extract(value_json,'$.requestId')=?
+        AND json_extract(value_json,'$.attemptNo')=? AND json_extract(value_json,'$.username')=?
+    ) AND EXISTS (
+      SELECT 1 FROM app_chat_messages WHERE scope=? AND id=? AND json_extract(record_json,'$.requestId')=?
+    )
+    ON CONFLICT(scope,id) DO NOTHING`).bind(auth.scope, message.id, message.timestamp, JSON.stringify(message),
+      auth.scope, "chat-attempt:" + user.id, user.requestId, user.attemptNo, auth.account.username,
+      auth.scope, user.id, user.requestId);
+}
+async function persistCommandReply(env, auth, prepared, result) {
+  const statement = commandReplyStatement(env.DB, auth, prepared.message, result);
+  return Boolean((await statement?.run())?.meta.changes);
+}
 app.post("/api/voice-command", async c => {
+  const startedAt = Date.now();
   const body = await c.req.json();
   if(body.commandId === undefined)return handleVoiceCommand(c);
   if(typeof body.commandId !== "string" || body.commandId.length < 8 || body.commandId.length > 100)return c.json({success:false,error:"Invalid command ID"},400);
-  const auth = await requireScopeAccess(c, body.userId);
+  const auth = await requireCachedCommandAccess(c, body.userId);
   if (!auth.ok) return auth.response;
+  const accessMs = Date.now() - startedAt;
   const stub = c.env.FINANCE_MEMORY.get(c.env.FINANCE_MEMORY.idFromName(auth.scope));
-  const stored = await c.env.DB.prepare("SELECT record_json FROM app_chat_messages WHERE scope=? AND id=?").bind(auth.scope,body.commandId).first();
+  let prepared;
+  if (body.chatMessage !== undefined) {
+    const message = body.chatMessage;
+    if (!message || message.role !== "user" || message.content !== body.input || message.clientMutationId !== body.commandId ||
+        (!body.resend && message.id !== body.commandId)) {
+      return c.json({ success: false, error: "Invalid chat command", safeToRetry: true }, 400);
+    }
+    const saved = await saveVersionedChat(c, auth, message, !body.resend);
+    if (!saved.ok) return saved;
+    prepared = await saved.json();
+    if (prepared.message.clientMutationId !== body.commandId) return c.json({ success: false, error: "Command ID mismatch" }, 409);
+  }
+  const stored = prepared
+    ? { record_json: JSON.stringify(prepared.message) }
+    : await c.env.DB.prepare("SELECT record_json FROM app_chat_messages WHERE scope=? AND id=?").bind(auth.scope,body.commandId).first();
   if(stored) {
     const message=JSON.parse(stored.record_json);
     if(message.role !== "user" || (message.byId !== auth.account.username && !( !message.byId && auth.scope === auth.account.scopeId)))return c.json({success:false,error:"Not your message"},403);
@@ -4189,8 +4377,58 @@ app.post("/api/voice-command", async c => {
   }
   if(!stored&&Number.isFinite(body.messageTimestamp)&&Math.abs(body.messageTimestamp)<8.64e15-8*36e5)body.referenceDate=new Date(body.messageTimestamp+8*36e5).toISOString().slice(0,10);
   body.memberName=auth.account.displayName;body.memberId=auth.account.username;
-  const result = await stub.runChatCommand(body, {Authorization: c.req.header("Authorization") || "", Cookie: c.req.header("Cookie") || ""}, auth.account.username);
-  return c.json(result.body, result.status);
+  const { username, scopeId, displayName } = auth.account;
+  const access = { ok: true, scope: auth.scope, account: { username, scopeId, displayName }, commandRole: auth.commandRole };
+  delete body.chatMessage;
+  body.persistReplyFor = prepared?.message;
+  if (!prepared || c.req.header("Accept") !== "application/x-ndjson") {
+    const result = await stub.runChatCommand(body, access);
+    if (prepared && !result.body.replySaved) {
+      const saved = persistCommandReply(c.env, auth, prepared, result).catch(() => console.warn("[chat-reply] persistence failed"));
+      try { c.executionCtx.waitUntil(saved); } catch { await saved; }
+    }
+    return c.json(result.body, result.status);
+  }
+
+  const encoder = new TextEncoder();
+  let streamController;
+  let connected = true;
+  const stream = new ReadableStream({
+    start(controller) { streamController = controller; },
+    cancel() { connected = false; }
+  });
+  const emit = event => {
+    if (connected) streamController.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
+  };
+  const preparedMs = Date.now() - startedAt;
+  let parsedMs;
+  emit({ type: "prepared", supersededReplyId: prepared.supersededReplyId });
+  const task = (async () => {
+    try {
+      const result = await stub.runChatCommand(body, access, preview => {
+        parsedMs = Date.now() - startedAt;
+        emit({ type: "parsed", preview });
+      });
+      emit({ type: "result", status: result.status, result: result.body });
+      try {
+        if ((result.body.replySaved || await persistCommandReply(c.env, auth, prepared, result)) && !connected) {
+          await stub.broadcastChange({ type: "chat-reply-saved" });
+        }
+      } catch {
+        console.warn("[chat-reply] persistence failed");
+      }
+      if (result.status >= 400 || Math.random() < 0.1) {
+        console.info("[chat-timing]", JSON.stringify({ accessMs, preparedMs, parsedMs, totalMs: Date.now() - startedAt, status: result.status }));
+      }
+    } catch {
+      emit({ type: "result", status: 503, result: { success: false, needsReview: true, message: "请求未能确认，请先检查账单记录。" } });
+    } finally {
+      if (connected) streamController.close();
+    }
+  })();
+  try { c.executionCtx.waitUntil(task); } catch { /* The stream also owns the task in local runners. */ }
+  return new Response(stream, { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" } });
+
 });
 
 app.get("/api/subscriptions", async (c) => {
@@ -4214,7 +4452,11 @@ app.post("/api/subscriptions", async (c) => {
     if (!auth.ok) return auth.response;
     const denied = await requireWriteAccess(c, auth, "manage");
     if (denied) return denied;
-    if (!name || !amount || !dayOfMonth) {
+    const value = Number(amount);
+    const cents = value * 100;
+    if (typeof name !== "string" || !name.trim() || !Number.isFinite(value) || value <= 0 ||
+        !Number.isSafeInteger(Math.round(cents)) || Math.abs(cents - Math.round(cents)) > 0.00001 ||
+        !Number.isInteger(dayOfMonth)) {
       return c.json({ success: false, error: "Missing name, amount, or dayOfMonth" }, 400);
     }
     if (dayOfMonth < 1 || dayOfMonth > 31) {
@@ -4222,8 +4464,8 @@ app.post("/api/subscriptions", async (c) => {
     }
     const item = await d1AddRecurring(c.env.DB, auth.scope, {
       id: crypto.randomUUID(),
-      name: String(name).slice(0, 100),
-      amount: Number(amount),
+      name: name.trim().slice(0, 100),
+      amount: value,
       category: String(category || "Other"),
       merchant: merchant ? String(merchant).slice(0, 100) : void 0,
       dayOfMonth,
@@ -4308,16 +4550,17 @@ app.post("/api/report", async (c) => {
     const { userId, month, member } = await c.req.json();
     const auth = await requireScopeAccess(c, userId);
     if (!auth.ok) return auth.response;
-    if (!month || !/^\d{4}-\d{2}$/.test(month)) {
-      return c.json({ success: false, error: "Invalid month (YYYY-MM)" }, 400);
+    if (!validMonth(month) || (member !== undefined && (typeof member !== "string" || member.length > 100))) {
+      return c.json({ success: false, error: "Invalid month or member" }, 400);
     }
-    let expenses = await getExpensesWithMigration(c.env, auth.scope);
-    if (member && member !== "all") {
-      expenses = expenses.filter(
-        (e) => e.byId === member || !e.byId && e.by === member
-      );
-    }
-    const report = await generateMonthlyReport(c.env.AI, month, expenses);
+    const target = member || "all";
+    const report = await monthlySnapshot(c.env.DB, auth.scope, month, target, "report-v1", async cache => {
+      const { results } = await c.env.DB.prepare(`SELECT * FROM expenses
+        WHERE scope=? AND deleted_at IS NULL AND date BETWEEN ? AND ? ${monthlyMemberFilter(target)}
+        ORDER BY date ASC, created_at ASC`)
+        .bind(auth.scope, previousMonth(month) + "-01", month + "-31", ...(target === "all" ? [] : [target, target])).all();
+      return generateMonthlyReport(c.env.AI, month, results.map(rowToExpense), cache);
+    });
     return c.json({ success: true, report });
   } catch {
     return c.json({ success: false, error: "Report generation failed" }, 500);
@@ -4328,18 +4571,25 @@ app.post("/api/report/weekly-insights", async (c) => {
     const { userId, weekStart, member } = await c.req.json();
     const auth = await requireScopeAccess(c, userId);
     if (!auth.ok) return auth.response;
-    const now = /* @__PURE__ */ new Date();
-    const day = (now.getDay() + 6) % 7;
-    const monday = new Date(now);
-    monday.setDate(monday.getDate() - day);
-    const ws = weekStart && /^\d{4}-\d{2}-\d{2}$/.test(weekStart) ? weekStart : monday.toISOString().slice(0, 10);
-    let expenses = await getExpensesWithMigration(c.env, auth.scope);
-    if (member && member !== "all") {
-      expenses = expenses.filter(
-        (e) => e.byId === member || !e.byId && e.by === member
-      );
+    const today = toTodayStr();
+    const local = new Date(today + "T00:00:00Z");
+    const day = (local.getUTCDay() + 6) % 7;
+    const move = (date, offset) => new Date(Date.parse(date) + offset * 86400000).toISOString().slice(0, 10);
+    if (weekStart && (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart) ||
+        !Number.isFinite(Date.parse(weekStart)) || move(weekStart, 0) !== weekStart)) {
+      return c.json({ success: false, error: "Invalid week start" }, 400);
     }
-    const budgets = await d1GetBudgets(c.env.DB, auth.scope);
+    const ws = weekStart || move(today, -day);
+    const target = typeof member === "string" && member ? member : "all";
+    const month = today.slice(0, 7);
+    const [rows, budgets] = await Promise.all([
+      c.env.DB.prepare(`SELECT * FROM expenses WHERE scope=? AND deleted_at IS NULL
+        AND (date BETWEEN ? AND ? OR date BETWEEN ? AND ?) ${monthlyMemberFilter(target)}
+        ORDER BY date, created_at`).bind(auth.scope, move(ws, -7), move(ws, 6), month + "-01", month + "-31",
+          ...(target === "all" ? [] : [target, target])).all(),
+      d1GetBudgets(c.env.DB, auth.scope)
+    ]);
+    const expenses = rows.results.map(rowToExpense);
     const [report, insights] = await Promise.all([
       generateWeeklyReport(c.env.AI, ws, expenses),
       Promise.resolve(detectAnomalies(expenses, budgets))
@@ -4436,6 +4686,7 @@ app.delete("/api/family/members/:username", async (c) => {
     const account = await sessionFromRequest(c, registry);
     if (!account) return c.json({ success: false, error: "未登录" }, 401);
     const result = await registry.removeFamilyMember(account.username, c.req.param("username"));
+    if (result.ok) invalidateCommandAccess(c.req.param("username"));
     if (!result.ok) return c.json({ success: false, error: result.error }, 400);
     return c.json({ success: true, members: result.members });
   } catch (err) {
@@ -4448,6 +4699,7 @@ app.post("/api/family/leave", async (c) => {
     const account = await sessionFromRequest(c, registry);
     if (!account) return c.json({ success: false, error: "未登录" }, 401);
     const result = await registry.leaveFamily(account.username);
+    if (result.ok) invalidateCommandAccess(account.username);
     if (!result.ok) return c.json({ success: false, error: result.error }, 400);
     return c.json({
       success: true,
@@ -4556,8 +4808,7 @@ async function requireScopeAccess(c, requestedScope) {
       response: c.json({ success: false, error: "scope required" }, 400)
     };
   }
-  const scopes = await accessibleScopes(c, account);
-  if (requestedScope !== scopes.personal && requestedScope !== scopes.family) {
+  if (requestedScope !== account.scopeId && requestedScope !== (await accessibleScopes(c, account)).family) {
     return {
       ok: false,
       response: c.json({ success: false, error: "无权访问该作用域" }, 403)
@@ -4565,11 +4816,142 @@ async function requireScopeAccess(c, requestedScope) {
   }
   return { ok: true, scope: requestedScope, account };
 }
+// Isolate-local grants remain usable while an aged entry is refreshed.
+const commandAccessCache = new Map();
+const commandAccessFlights = new Map();
+const COMMAND_ACCESS_REFRESH_MS = 30 * 60 * 1000;
+const COMMAND_ACCESS_LIMIT = 256;
+
+function storeCommandAccess(tokenHash, scope, account, commandRole) {
+  const key = JSON.stringify([tokenHash, scope]);
+  const { username, scopeId, displayName } = account;
+  const access = { ok: true, scope, account: { username, scopeId, displayName }, commandRole };
+  if (!commandAccessCache.has(key) && commandAccessCache.size >= COMMAND_ACCESS_LIMIT) {
+    commandAccessCache.delete(commandAccessCache.keys().next().value);
+  }
+  commandAccessCache.set(key, { access, refreshAfter: Date.now() + COMMAND_ACCESS_REFRESH_MS });
+  return access;
+}
+
+function invalidateCommandAccess(username) {
+  const member = String(username).trim().toLowerCase();
+  for (const [key, cached] of commandAccessCache) {
+    if (cached.access.account.username.toLowerCase() === member) commandAccessCache.delete(key);
+  }
+}
+
+function familyCommandRole(account, scope, family) {
+  const key = account.username.trim().toLowerCase();
+  if (family?.scopeId !== scope || !family.memberUsernames.includes(key)) return null;
+  const role = family.memberRoles?.[key] ?? (key === family.ownerUsername ? "admin" : "contributor");
+  return ["admin", "contributor", "viewer"].includes(role) ? role : null;
+}
+
+async function warmCommandAccess(c, account, family) {
+  // Bootstrap already authenticated this session and looked up its family.
+  const token = accountTokenFromRequest(c);
+  if (!token) return;
+  const tokenHash = await sha256Hex(`${token}::${PEPPER}`);
+  storeCommandAccess(tokenHash, account.scopeId, account);
+  if (family?.scopeId && family.scopeId !== account.scopeId) {
+    const role = familyCommandRole(account, family.scopeId, family);
+    if (role) storeCommandAccess(tokenHash, family.scopeId, account, role);
+  }
+}
+
+async function requireCachedCommandAccess(c, scope) {
+  const token = accountTokenFromRequest(c);
+  if (!token || token.length < 20 || token.length > 100 || typeof scope !== "string" || !scope) {
+    return requireScopeAccess(c, scope);
+  }
+  const tokenHash = await sha256Hex(`${token}::${PEPPER}`);
+  const key = JSON.stringify([tokenHash, scope]);
+  const cached = commandAccessCache.get(key);
+  if (!cached) {
+    const pending = commandAccessFlights.get(key);
+    if (pending) {
+      const access = await pending;
+      return access.ok ? access : { ...access, response: access.response.clone() };
+    }
+    const flight = refreshCommandAccess(c, scope, key, tokenHash).finally(() => commandAccessFlights.delete(key));
+    commandAccessFlights.set(key, flight);
+    return flight;
+  }
+  if (!cached.refreshing && Date.now() >= cached.refreshAfter) {
+    cached.refreshing = refreshCommandAccess(c, scope, key, tokenHash, cached)
+      .catch(() => {
+        // Retry a failed refresh on a later request, with a short backoff.
+        cached.refreshAfter = Date.now() + 60_000;
+      })
+      .finally(() => { cached.refreshing = undefined; });
+    try { c.executionCtx.waitUntil(cached.refreshing); } catch { /* Local runners may omit ExecutionContext. */ }
+  }
+  return cached.access;
+}
+
+async function refreshCommandAccess(c, scope, key, tokenHash, previous) {
+  const reject = auth => {
+    if (previous && commandAccessCache.get(key) === previous) commandAccessCache.delete(key);
+    return auth;
+  };
+  const auth = await loadCommandAccess(c, scope, tokenHash);
+  if (!auth.ok) return reject(auth);
+  if (previous && commandAccessCache.get(key) !== previous) return auth;
+  return storeCommandAccess(tokenHash, scope, auth.account, auth.commandRole);
+}
+
+async function loadCommandAccess(c, scope, tokenHash) {
+  if (c.env.APP_STORAGE_MODE === "d1") {
+    const db = c.env.DB;
+    const now = Date.now();
+    const row = await db.prepare(`SELECT s.id, s.username, s.expires_at,
+        a.record_json AS account_json, f.record_json AS family_json
+      FROM account_sessions s
+      LEFT JOIN app_user_accounts a ON a.username_key = lower(trim(s.username))
+      LEFT JOIN app_family_memberships m ON m.username_key = a.username_key
+      LEFT JOIN app_families f ON f.code = m.family_code
+      WHERE s.token_hash = ? AND s.revoked = 0 AND s.expires_at >= ?`)
+      .bind(tokenHash, now).first();
+    if (!row) return { ok: false, response: c.json({ success: false, error: "未登录" }, 401) };
+    if (row.account_json) {
+      const account = JSON.parse(row.account_json);
+      let commandRole;
+      if (scope !== account.scopeId) {
+        const family = row.family_json ? JSON.parse(row.family_json) : null;
+        commandRole = familyCommandRole(account, scope, family);
+        if (!commandRole) {
+          return { ok: false, response: c.json({ success: false, error: "无权访问该作用域" }, 403) };
+        }
+      }
+      if (Number(row.expires_at) - SESSION_TTL_MS <= now - COMMAND_ACCESS_REFRESH_MS) {
+        const updated = db.batch([
+          db.prepare("UPDATE account_sessions SET expires_at = max(expires_at, ?) WHERE id = ? AND revoked = 0").bind(now + SESSION_TTL_MS, row.id),
+          db.prepare("UPDATE login_devices SET last_seen = max(last_seen, ?) WHERE username = ? AND session_id = ?").bind(now, row.username, row.id)
+        ]).catch(() => console.warn("[command-access] session activity update failed"));
+        try { c.executionCtx.waitUntil(updated); } catch { /* Local runners may omit ExecutionContext. */ }
+      }
+      return { ok: true, scope, account, commandRole };
+    }
+    // A session may predate the account registry's D1 migration.
+  }
+
+  const auth = await requireScopeAccess(c, scope);
+  if (!auth.ok || scope === auth.account.scopeId) return auth;
+  const role = await registryStub(c).getMemberRole(auth.account.username);
+  if (!role.ok || role.scopeId !== scope || !role.role) {
+    return { ok: false, response: c.json({ success: false, error: "无权访问该作用域" }, 403) };
+  }
+  return { ...auth, commandRole: role.role };
+}
 async function requireWriteAccess(c, auth, level = "expense") {
+  if (auth.scope === auth.account.scopeId) return null;
   const registry = registryStub(c);
-  const roleRes = await registry.getMemberRole(auth.account.username);
-  if (!roleRes.ok || !roleRes.role) return null;
-  if (auth.scope !== roleRes.scopeId) return null;
+  const roleRes = auth.commandRole === undefined
+    ? await registry.getMemberRole(auth.account.username)
+    : { ok: true, role: auth.commandRole, scopeId: auth.scope };
+  if (!roleRes.ok || !roleRes.role || auth.scope !== roleRes.scopeId) {
+    return c.json({ success: false, error: "无权修改该账本" }, 403);
+  }
   if (roleRes.role === "viewer") {
     return c.json({ success: false, error: "你的角色为「只读」，无法进行此操作" }, 403);
   }
@@ -4714,6 +5096,7 @@ app.post("/api/account/devices/:sessionId/logout", async (c) => {
     if (!account) return c.json({ success: false, error: "未登录" }, 401);
     const done = await revokeSession(c.env.DB, account.username, c.req.param("sessionId"));
     if (!done) return c.json({ success: false, error: "设备不存在或已登出" }, 404);
+    invalidateCommandAccess(account.username);
     return c.json({ success: true });
   } catch (err) {
     return c.json({ success: false, error: String(err) }, 500);
@@ -5222,6 +5605,7 @@ app.post("/api/family/members/:username/role", async (c) => {
       return c.json({ success: false, error: "角色仅支持 admin / contributor / viewer" }, 400);
     }
     const result = await registry.setMemberRole(account.username, c.req.param("username"), role);
+    if (result.ok) invalidateCommandAccess(c.req.param("username"));
     if (!result.ok) return c.json({ success: false, error: result.error }, 400);
     const roleRes = await registry.getMemberRole(account.username);
     if (roleRes.ok && roleRes.scopeId) {
@@ -5360,10 +5744,11 @@ app.get("/api/stats/monthly", async (c) => {
     const auth = await requireScopeAccess(c, c.req.query("scope"));
     if (!auth.ok) return auth.response;
     const month = c.req.query("month") || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7);
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    const member = c.req.query("member") || "all";
+    if (!validMonth(month) || member.length > 100) {
       return c.json({ success: false, error: "month 格式应为 YYYY-MM" }, 400);
     }
-    const stats = await d1MonthlyStats(c.env.DB, auth.scope, month);
+    const stats = await d1MonthlyStats(c.env.DB, auth.scope, month, member);
     return c.json({ success: true, month, ...stats });
   } catch (err) {
     return c.json({ success: false, error: String(err) }, 500);
@@ -5785,9 +6170,34 @@ app.get("/api/sync-ws", async (c) => {
   const stub = c.env.FINANCE_MEMORY.get(c.env.FINANCE_MEMORY.idFromName(scope));
   return stub.fetch(c.req.raw);
 });
+async function catchUpDueSubscriptions(env, reference) {
+  const local = new Date(reference + 8 * 3600000);
+  const month = local.toISOString().slice(0, 7);
+  const { results } = await env.DB.prepare(`SELECT DISTINCT scope FROM recurring_expenses
+    WHERE active = 1 AND day_of_month BETWEEN 1 AND 31
+      AND min(day_of_month, ?) <= ? AND (last_run IS NULL OR last_run <> ?)
+      AND date(created_at / 1000, 'unixepoch', '+8 hours') <=
+          (? || '-' || printf('%02d', min(day_of_month, ?)))`)
+    .bind(daysInMonth(local), local.getUTCDate(), month, month, daysInMonth(local)).all();
+  for (let i = 0; i < results.length; i += 10) {
+    const batch = await Promise.allSettled(results.slice(i, i + 10).map(({scope}) =>
+      env.FINANCE_MEMORY.get(env.FINANCE_MEMORY.idFromName(scope)).catchUpSubscriptions(reference)
+    ));
+    for (const result of batch) {
+      if (result.status === "rejected") console.error("[subscriptions] scheduled catch-up failed", result.reason);
+    }
+  }
+}
 const index = {
   fetch: (request, env, ctx) => app.fetch(request, env, ctx),
-  async scheduled(_controller, env) {
+  async scheduled(controller, env) {
+    if (env.APP_STORAGE_MODE === "d1") {
+      try {
+        await catchUpDueSubscriptions(env, controller.scheduledTime ?? Date.now());
+      } catch (err) {
+        console.error("[subscriptions] scheduled catch-up failed", err);
+      }
+    }
     try {
       const result = await runFullDoBackup(env, "cron");
       console.log("[do-backup] cron run finished:", JSON.stringify(result));
@@ -5808,4 +6218,4 @@ export { app as liveApp, d1GetExpenses, d1UpdateExpense, d1SoftDeleteExpense, d1
   d1ImportExpenses, d1AddExpense, writeDoStorageBackup, readDoStorageBackup,
   deleteDoBackupKeys, createSession, verifySession, revokeSession };
 
-export {executeVoiceCommand, detectFastIntent, classifyIntent};
+export {commandReplyStatement, catchUpDueSubscriptions, executeVoiceCommand, detectFastIntent, classifyIntent, commandExpenseLookup, rowToExpense, d1GetExpenseById};

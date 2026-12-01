@@ -448,3 +448,27 @@ CSV 解析失败|Couldn't read this CSV
 同步失败3次，已暂停|Sync failed 3 times. Paused.
 同步失败3次，操作已保存在此设备，请检查网络或权限后重试|Sync failed 3 times. Your action is saved on this device. Check your connection or permissions, then retry.
 未能保存撤销操作，请重试|Could not save Undo on this device. Please retry.
+回复未能保存到聊天记录|Could not save reply to chat history
+正在入账|Saving transaction
+入账结果未能确认，请先检查账单|Could not confirm the transaction. Check Activity first.
+新增订阅|New subscription
+订阅名称|Subscription name
+金额（元）|Amount (¥)
+每月扣费日|Monthly billing day
+请选择日期|Choose a day
+遇到短月份，在当月最后一天入账。|In shorter months, the charge is recorded on the last day.
+首次入账日|First posting date
+检查订阅|Review subscription
+确认添加订阅|Confirm subscription
+返回修改|Back to edit
+订阅保存失败，请重试。|Could not save the subscription. Please try again.
+共 {n} 笔|{n} entries
+查看记录|View record
+取消待记账|Cancel draft
+已入账|Saved
+未确认入账|Not confirmed
+已保存到此设备|Saved on this device
+条待同步|pending
+正在重连|Reconnecting
+筛选与搜索|Filter and search
+月份|Month

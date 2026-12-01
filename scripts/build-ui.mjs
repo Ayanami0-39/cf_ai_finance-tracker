@@ -26,7 +26,13 @@ const version = createHash('sha256').update(JSON.stringify(sources) + css + brid
 const base = '/ui/' + version;
 
 function patchJavaScript(name, source) {
-  if (name.startsWith('StatsSection-')) source += '\n' + statsTabs;
+  if (name.startsWith('StatsSection-')) {
+    const draft = ',[H,ae]=l.useState({name:"",amount:"",dayOfMonth:"1"})';
+    const add = source.indexOf('const ut=async()=>');
+    const remove = source.indexOf('ht=async a=>', add);
+    if (!source.includes(draft) || add < 0 || remove < 0) throw new Error('Subscription form no longer matches the reviewed baseline');
+    source = (source.slice(0, add) + 'const ' + source.slice(remove)).replace(draft, '') + '\n' + statsTabs;
+  }
   if (name.startsWith('index-')) source += '\n' + actionMenu + '\n' + entryTools + '\n' + chatFlow;
   const parsed = ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const edits = [];
@@ -52,13 +58,34 @@ function patchJavaScript(name, source) {
       const binding = node.name.getText(parsed);
       const stored = { '[m,y]': 'category', '[h,g]': 'member', '[x,S]': 'query' }[binding];
       if (stored && node.initializer?.getText(parsed).startsWith('T.useState(')) { replace(node.initializer, `T.useState(()=>FiscusLedger.loadFilters(c).${stored})`); return; }
-      if (binding === 'Q') { replace(node.initializer, 'T.useMemo(()=>{const query=x.trim().toLowerCase();return [...n].sort((a,b)=>b.createdAt-a.createdAt).filter(entry=>(fiscusMonth==="all"||entry.date?.slice(0,7)===fiscusMonth)&&(m==="all"||entry.category===m)&&(h==="all"||entry.byId===h||(!entry.byId&&entry.by===h))&&(!query||`${entry.date||""} ${entry.merchant||""} ${entry.description||""} ${entry.category} ${f(entry.category)} ${entry.amount}`.toLowerCase().includes(query)))},[n,m,h,x,f,fiscusMonth])'); return; }
+      if (binding === 'Q') { replace(node.initializer, 'T.useMemo(()=>{const query=x.trim().toLowerCase();return [...n].sort((a,b)=>String(b.date||"").localeCompare(String(a.date||""))||b.createdAt-a.createdAt).filter(entry=>(fiscusMonth==="all"||entry.date?.slice(0,7)===fiscusMonth)&&(m==="all"||entry.category===m)&&(h==="all"||entry.byId===h||(!entry.byId&&entry.by===h))&&(!query||`${entry.date||""} ${entry.merchant||""} ${entry.description||""} ${entry.category} ${f(entry.category)} ${entry.amount}`.toLowerCase().includes(query)))},[n,m,h,x,f,fiscusMonth])'); return; }
       if (binding === 'q') { replace(node.initializer, 'fiscusMonth!=="all"||m!=="all"||h!=="all"||x.trim()!==""'); return; }
+      if (binding === '[R,U]') { replace(node.initializer,'T.useState(()=>FiscusActivityPosition(FiscusActivityKey(c,fiscusMonth,m,h,x)).limit)'); return; }
+      if (binding === 'St') { replace(node.initializer,'T.useMemo(()=>{const groups=[];let current;for(const entry of Q){const key=entry.date||"未知";if(current?.key!==key){current={key,label:window.FiscusUI.formatRecordDate(key),items:[],income:0,expense:0};groups.push(current);}current.items.push(entry);current[entry.type==="income"?"income":"expense"]+=entry.amount;}return groups;},[Q])');return;}
       if (binding === 'rt') { replace(node.initializer.body, '{setFiscusMonth("all");y("all");g("all");S("")}'); return; }
     }
-    if (name.startsWith('index-') && componentName === 'By' && ts.isCallExpression(node) && node.expression.getText(parsed) === 'T.useEffect' && node.arguments[0]?.getText(parsed).includes('U(C)') && node.arguments[1]?.getText(parsed) === '[m,h,x]') { insert(node.arguments[1].end - 1, ',fiscusMonth'); }
+    if (name.startsWith('index-') && componentName === 'By' && ts.isCallExpression(node) && node.expression.getText(parsed) === 'T.useEffect' && node.arguments[0]?.getText(parsed).includes('U(C)') && node.arguments[1]?.getText(parsed) === '[m,h,x]') {
+      replace(node.arguments[0], '()=>{U(FiscusActivityPosition(FiscusActivityKey(c,fiscusMonth,m,h,x)).limit)}');
+      replace(node.arguments[1], '[c,m,h,x,fiscusMonth]');
+    }
+    if (name.startsWith('index-') && componentName === 'By' && ts.isPropertyAssignment(node) && node.name.getText(parsed) === 'className') {
+      const value = node.initializer.getText(parsed);
+      if (value === '"flex-1 overflow-y-auto px-4 pb-6"') {
+        insert(node.getStart(parsed), 'ref:fiscusActivityScroll.scroll,onScroll:fiscusActivityScroll.save,');
+        replace(node.initializer, '"fiscus-activity-scroll flex-1 overflow-y-auto px-4 pb-6"');
+      }
+      if (value.includes('sticky top-0 bg-background/95')) replace(node.initializer, value.replace('"flex ', '"fiscus-activity-date flex '));
+    }
     if(name.startsWith('index-') && componentName==='XM' && ts.isCallExpression(node) && node.expression.getText(parsed)==='i' && ['Bt.chat?.messages??[]','$.chat.messages'].includes(node.arguments[0]?.getText(parsed))) {const snapshot=node.arguments[0].getText(parsed).startsWith('Bt')?'Bt':'$';replace(node.arguments[0],`current=>FiscusMergeMessages(${node.arguments[0].getText(parsed)},current,${snapshot}.family?.scopeId||${snapshot}.account.scopeId,${snapshot}.account.username)`);return;}
 
+    if (name.startsWith('index-') && ts.isFunctionDeclaration(node) && node.name?.text === 'VM') {
+      replace(node.body, '{FiscusUseLedgerSync(n,i,l)}');
+      return;
+    }
+    if (name.startsWith('index-') && componentName === 'XM' && ts.isCallExpression(node) && node.expression.getText(parsed) === 'VM') {
+      replace(node.arguments[2], 'event=>{if(event.type==="chat-reply-saved"||event.type==="sync-chat"){Mn(dt);return;}if(event.by===h?.username)return;const expenseId=event.payload?.expenseId;if(expenseId&&["expense-added","expense-updated","expense-deleted"].includes(event.type)){const scope=dt,username=h?.username;ot("/expenses/"+encodeURIComponent(scope)+"?id="+encodeURIComponent(expenseId)).then(result=>{if(fiscusContext.current?.scopeId!==scope||fiscusContext.current?.username!==username)return;if(!result.success)return mt();o(items=>FiscusLedger.mergeExpenses([...items.filter(item=>item.id!==expenseId),...(result.expense?[result.expense]:[])],scope,username));Mn(scope)}).catch(()=>{if(fiscusContext.current?.scopeId===scope&&fiscusContext.current?.username===username)mt()});return;}mt();if(event.type==="role-changed")Kt.getMyRole().then(result=>q(result.success?result.role:null)).catch(()=>{})}');
+      return;
+    }
     if (name.startsWith('index-') && componentName === 'XM' && ts.isCallExpression(node) && node.expression.getText(parsed) === 'o') {
       if (node.arguments[0]?.getText(parsed) === '$.expenses') { insert(node.getStart(parsed), 'fiscusLedgerReady.current=$.family?.scopeId||$.account.scopeId,'); replace(node.arguments[0], 'FiscusLedger.mergeExpenses($.expenses,$.family?.scopeId||$.account.scopeId,$.account.username)'); }
       if (node.arguments[0]?.getText(parsed) === 'Bt.expenses??[]') { insert(node.getStart(parsed), 'fiscusLedgerReady.current=Bt.family?.scopeId||Bt.account.scopeId,'); replace(node.arguments[0], 'FiscusLedger.mergeExpenses(Bt.expenses??[],Bt.family?.scopeId||Bt.account.scopeId,Bt.account.username)'); }
@@ -78,9 +105,90 @@ function patchJavaScript(name, source) {
       replace(node, 'v.jsx(FiscusAccountMenu,{account:n,familyCode:l,role:k,onClose:()=>g(false),onEditProfile:i,onOpenFamily:o,onRefresh:c,onLogout:U})');
       return;
     }
+    if (name.startsWith('index-') && ts.isMethodDeclaration(node) && node.name.getText(parsed) === 'getBootstrap') {
+      replace(node.body, '{return FiscusGetBootstrap()}');
+      return;
+    }
+    if (name.startsWith('index-') && ts.isMethodDeclaration(node) && node.name.getText(parsed) === 'getMonthlyStats') {
+      insert(node.parameters[1].end, ',member="all"');
+      replace(node.body, '{return ot("/stats/monthly?"+new URLSearchParams({scope:n,month:i,member}),{retries:1})}');
+      insert(node.end, ',hasPendingLedger(scope,username){return FiscusLedger.snapshot.entries.some(entry=>entry.scopeId===scope&&entry.username===username)}');
+      return;
+    }
+    if (name.startsWith('index-') && ts.isMethodDeclaration(node) && node.name.getText(parsed) === 'getExpenses') {
+      insert(node.parameters[0].end, ',filter');
+      replace(node.body, '{return ot("/expenses/"+encodeURIComponent(n)+(filter?"?"+new URLSearchParams(filter):""),{retries:1})}');
+      return;
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isPropertyAssignment(node)
+        && node.name.getText(parsed) === 'initial' && node.initializer.getText(parsed) === '"hidden"'
+        && node.parent.getText(parsed).includes('staggerChildren')) {
+      replace(node.initializer, 'false');
+      return;
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isCallExpression(node)
+        && node.arguments[1] && ts.isObjectLiteralExpression(node.arguments[1])) {
+      const props = node.arguments[1].properties;
+      const style = props.find(prop => prop.name?.getText(parsed) === 'className');
+      const children = props.find(prop => prop.name?.getText(parsed) === 'children');
+      if (style && children?.initializer?.getText(parsed).startsWith('[e.jsx(le,{label:"支出",value:L.expense')) {
+        replace(style.initializer, '"fiscus-insight-totals grid gap-2 md:gap-3"');
+      }
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isVariableDeclaration(node) && node.name.getText(parsed) === 'L') {
+      insert(node.getStart(parsed), 'historical=useHistoricalMonth(t,r,u,p==="month"&&r<ve(new Date),n),categoryExpenses=useMonthlyCategory(t,r,u,C,_,!!historical),');
+      replace(node.initializer, 'l.useMemo(()=>historical||(p==="week"&&w?Be(_,w.from,w.to):we(_,r)),[historical,_,r,p,w])');
+      return;
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isPropertyAssignment(node)
+        && node.name.getText(parsed) === 'expenses' && node.initializer.getText(parsed) === '_'
+        && node.parent.getText(parsed).includes('category:C,onClose:')) {
+      replace(node.initializer, 'categoryExpenses');
+      return;
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isCallExpression(node)
+        && node.arguments[1]?.getText(parsed).startsWith('{className:"flex gap-1.5 items-center pt-2 border-t border-border/40",children:[')
+        && node.arguments[1].getText(parsed).includes('placeholder:"订阅名称（如房租）"')) {
+      replace(node, 'e.jsx(FiscusSubscriptionForm,{scopeId:t,onCreated:item=>mt(items=>[...items.filter(sub=>sub.id!==item.id),item].sort((a,b)=>a.dayOfMonth-b.dayOfMonth))},t)');
+      return;
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'hs' && ts.isCallExpression(node)
+        && node.arguments[0]?.getText(parsed) === 'Me') {
+      const children = node.arguments[1].properties.find(property => property.name?.getText(parsed) === 'children').initializer;
+      // Keep the conditional render, but unmount the native modal as soon as it closes.
+      edits.push({ start: node.getStart(parsed), end: children.getStart(parsed), content: '' });
+      edits.push({ start: children.end, end: node.end, content: '' });
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'hs' && ts.isCallExpression(node) && node.arguments[0]?.getText(parsed) === '$.div'
+        && node.arguments[1]?.getText(parsed).includes('className:"fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"')) {
+      replace(node.arguments[0], 'FiscusCategoryOverlay');
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'hs' && ts.isPropertyAssignment(node)
+        && node.initializer.getText(parsed) === '"text-sm font-semibold text-foreground leading-tight truncate"') {
+      insert(node.getStart(parsed), 'id:"fiscus-category-title",');
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'hs' && ts.isStringLiteral(node)) {
+      const categoryClasses = {
+        'relative z-10 w-full max-w-md bg-card border rounded-2xl shadow-2xl overflow-hidden max-h-[75dvh] flex flex-col': 'fiscus-category-dialog',
+        'overflow-y-auto flex-1': 'fiscus-category-list',
+      };
+      if (Object.hasOwn(categoryClasses, node.text)) {
+        replace(node, JSON.stringify(categoryClasses[node.text] + ' ' + node.text));
+        return;
+      }
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'hs' && ts.isCallExpression(node)
+        && node.getText(parsed) === 'u.map(i=>e.jsx(Mt,{expense:i,member:C(i)},i.id))') {
+      replace(node, 'e.jsx(FiscusCategoryProjects,{expenses:u,memberFor:C})');
+      return;
+    }
     if (name.startsWith('StatsSection-') && componentName === 'xs' && ts.isCallExpression(node) && node.arguments[0]?.getText(parsed) === '"span"' && node.arguments[1]?.getText(parsed).includes('children:[Number(p),"月"]')) { replace(node, 'null'); return; }
     if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isCallExpression(node) && node.arguments[0]?.getText(parsed) === '"p"' && node.arguments[1]?.getText(parsed).includes('children:"按月或按周查看收支与分类占比"')) { replace(node, 'null'); return; }
     // Keep the corner avatar badge, but remove the duplicate emoji beside the author.
+    if (name.startsWith('index-') && componentName === 'W2' && ts.isArrayLiteralExpression(node)
+        && node.elements.some(item => item.getText(parsed).startsWith('n.expense&&!z&&'))) {
+      insert(node.end - 1, ',v.jsx(FiscusReplyEntries,{entries:n.entryResults}),n.pendingDraft&&n.byId===Yi?.username&&n.scopeId===Yi?.scopeId&&v.jsx("button",{type:"button",className:"mt-2 min-h-10 text-xs text-primary",onClick:()=>window.dispatchEvent(new CustomEvent("fiscus:cancel-draft",{detail:n})),children:"取消待记账"})');
+    }
     if (name.startsWith('index-') && componentName === 'W2' && ts.isBinaryExpression(node) && node.getText(parsed) === 'm&&v.jsx("span",{children:m.emoji})') { replace(node, 'null'); return; }
     if (name.startsWith('index-') && ts.isMethodDeclaration(node) && node.name.getText(parsed) === 'updateExpense') { replace(node.body, '{return FiscusLedger.saveMutation("edit",n,i,l)}'); return; }
     if (name.startsWith('index-') && ts.isMethodDeclaration(node) && node.name.getText(parsed) === 'restoreFromRecycleBin') { replace(node.body, '{const previous=[...FiscusLedger.snapshot.entries,...FiscusLedger.snapshot.receipts].reverse().find(entry=>entry.expenseId===i&&entry.scopeId===n&&entry.username===Jo()?.username);return FiscusLedger.saveMutation("restore",n,i,undefined,previous?.expense)}'); return; }
@@ -181,7 +289,7 @@ function patchJavaScript(name, source) {
         return;
       }
       if (name.startsWith('index-') && node.name.text === '$w') {
-        replace(node.body, '{try{localStorage.setItem(av,JSON.stringify({...n,version:3,completeLedger:true,savedAt:Date.now()}))}catch{/* Preserve the previous snapshot if storage is full or unavailable. */}}');
+        replace(node.body, '{FiscusSaveBootstrap(n)}');
         return;
       }
       if (name.startsWith('StatsSection-') && node.name.text === 'fs') {
@@ -193,16 +301,33 @@ function patchJavaScript(name, source) {
         insert(sections.elements[5].getStart(parsed), 'p==="month"&&e.jsxs("details",{className:"fiscus-insight-tools",children:[e.jsx("summary",{children:"管理工具"}),e.jsxs("div",{className:"fiscus-insight-tools-content",children:[');
         insert(sections.elements[11].end, ']})]})');
       }
+      if (name.startsWith('StatsSection-') && node.name.text === 'rs') {
+        replace(node.body, '{return n}');
+        return;
+      }
+      if (name.startsWith('index-') && node.name.text === 'sw') {
+        const returned = node.body.statements.find(statement => ts.isReturnStatement(statement));
+        const children = returned.expression.arguments[1].properties.find(property => property.name?.getText(parsed) === 'children').initializer;
+        insert(children.end - 1, ',v.jsxs("div",{className:"fiscus-summary-daily",children:[v.jsx("div",{children:v.jsx("p",{children:window.FiscusUI.translate("日均支出")})}),v.jsxs("p",{className:"fiscus-summary-amount",children:["¥",(c/Math.max(1,new Date().getDate())).toFixed(2)]})]})');
+      }
       if (name.startsWith('index-') && node.name.text === 'By') {
         insert(node.body.getStart(parsed) + 1, 'const [fiscusMonth,setFiscusMonth]=T.useState(()=>FiscusLedger.loadFilters(c).month);');
         insert(node.body.statements[0].end, 'T.useEffect(()=>FiscusLedger.saveFilters(c,{category:m,member:h,query:x,month:fiscusMonth}),[c,m,h,x,fiscusMonth]);');
         const returned = node.body.statements.find(s => ts.isReturnStatement(s));
+        insert(returned.getStart(parsed), 'const fiscusActivityScroll=FiscusUseActivityScroll(FiscusActivityKey(c,fiscusMonth,m,h,x),R,Q.length);');
         const childrenOf = object => object.properties.find(p => p.name.getText(parsed) === 'children').initializer;
         const controls = childrenOf(childrenOf(childrenOf(returned.expression.arguments[1]).elements[1].arguments[1]).elements[0].arguments[1]);
         if (controls.elements.length !== 4) throw new Error('Activity actions no longer match the reviewed baseline');
         insert(controls.elements[1].getStart(parsed), 'v.jsxs(FiscusActionMenu,{children:[');
         insert(controls.elements[3].end, ']})');
         const sections = childrenOf(childrenOf(returned.expression.arguments[1]).elements[1].arguments[1]);
+        const toolbar = childrenOf(returned.expression.arguments[1]).elements[1].arguments[1];
+        const toolbarClass = toolbar.properties.find(property => property.name?.getText(parsed) === 'className');
+        replace(toolbarClass.initializer, '"fiscus-activity-toolbar px-4 pb-2 space-y-2"');
+        insert(sections.elements[0].getStart(parsed), 'v.jsxs("details",{className:"fiscus-activity-filters",children:[v.jsx("summary",{children:["🔍 ",window.FiscusUI.translate("筛选与搜索")]}),v.jsxs("div",{className:"fiscus-activity-filter-content",children:[');
+        insert(sections.elements[1].end, ',' + sections.elements[5].getText(parsed) + ',v.jsx(FiscusActivityMonthSelector,{expenses:n,scopeId:c,month:fiscusMonth,onMonthChange:setFiscusMonth})]})]}),');
+        replace(sections.elements[5], 'null');
+        skipped.add(sections.elements[5].pos);
         insert(sections.end - 1, ',v.jsx(FiscusActivityTools,{expenses:n,scopeId:c,month:fiscusMonth,onMonthChange:setFiscusMonth,canWrite:!!i,onSaved:expense=>{setFiscusMonth(expense.date.slice(0,7));y("all");g("all");S("")}})');
       }
       if (name.startsWith('index-') && node.name.text === 'LM') insert(node.body.end-1,';window.dispatchEvent(new Event("fiscus:chat-context-changed"))');
@@ -223,6 +348,9 @@ function patchJavaScript(name, source) {
         if (!ts.isArrayLiteralExpression(children) || children.elements.length !== 3) throw new Error('Chat layout no longer matches the reviewed baseline');
         replace(children.elements[0], 'null');
         skipped.add(children.elements[0].pos);
+        const composer = children.elements[2].arguments[1].properties.find(property => property.name.getText(parsed) === 'children');
+        insert(composer.initializer.getStart(parsed),'[v.jsx(FiscusChatConnectionStatus,{}),');
+        insert(composer.initializer.end,']');
         insert(children.elements[2].getStart(parsed), 'fiscusAway&&v.jsx("div",{className:"fiscus-chat-jump",children:v.jsx("button",{type:"button",onClick:()=>{fiscusFollow.current=true;setFiscusAway(false);k()},children:window.FiscusUI.translate("回到最新消息")})}),');
       }
       if (name.startsWith('index-') && node.name.text === 'rw') {
@@ -230,6 +358,14 @@ function patchJavaScript(name, source) {
         const object = returned.expression.arguments[1];
         const children = object.properties.find(p => ts.isPropertyAssignment(p) && p.name.getText(parsed) === 'children').initializer;
         if (!ts.isArrayLiteralExpression(children) || children.elements.length !== 4) throw new Error('Activity row no longer matches the reviewed baseline');
+        const icon = children.elements[0];
+        const badge = 'g&&v.jsx("span"';
+        if (!icon.getText(parsed).includes(badge)) throw new Error('Record icon no longer matches the reviewed baseline');
+        insert(node.parameters[0].name.end - 1, ',iconOnly,projectMembers');
+        insert(returned.getStart(parsed), 'const entryIcon=' + icon.getText(parsed).replace(badge,
+          'projectMembers?.length?v.jsx(FiscusProjectAvatars,{members:projectMembers}):' + badge) + ';if(iconOnly)return entryIcon;');
+        replace(icon, 'entryIcon');
+        skipped.add(icon.pos);
         insert(children.elements[0].getStart(parsed), 'v.jsxs("div",{className:"fiscus-entry-details",children:[');
         insert(children.elements[1].end, ']})');
         const total = children.elements[2].arguments[1];
@@ -274,8 +410,9 @@ function patchJavaScript(name, source) {
       if (name.startsWith('index-') && node.name.text === 'Z2') replace(node.body, '{return window.FiscusUI.getLanguage()}');
       if (name.startsWith('index-') && node.name.text === 'XM') {
         insert(node.body.getStart(parsed) + 1, '_f();const fiscusPendingReplies=T.useRef(0),fiscusContext=T.useRef(null),fiscusLedgerReady=T.useRef(null);const [fiscusUndo,setFiscusUndo]=T.useState([]);');
-        insert(node.body.statements[0].end, 'T.useEffect(()=>{if(h&&fiscusLedgerReady.current===dt)$w({account:h,family:U,expenses:l,chat:{messages:n,hasMore:ut}})},[l,n,h,U,dt]);');
-        insert(node.body.statements[0].end, 'T.useEffect(()=>{const synced=event=>{const {entry,result,context}=event.detail;if(!h?.username||context.scopeId!==dt||context.username!==h.username)return;const message=n.find(item=>item.id===entry.chatMessage.id)||entry.chatMessage,state=FiscusChatState.entries.get(FiscusChatState.key(dt,h.username,message.id));if(state&&!["error","queued"].includes(state.phase))return;if(n.some(item=>item.replyTo===message.id&&item.requestId===message.requestId&&item.id.startsWith("reply:")))return;dn(message.content,message,result)};window.addEventListener("fiscus:chat-synced",synced);return()=>window.removeEventListener("fiscus:chat-synced",synced)},[dt,h?.username,n]);');
+        insert(node.body.statements[0].end, 'T.useEffect(()=>{if(h&&fiscusLedgerReady.current===dt)$w({account:h,family:U,expenses:l,chat:{messages:n.filter(message=>!message.transient&&!message.id.startsWith("preview:")),hasMore:ut}})},[l,n,h,U,dt]);');
+        insert(node.body.statements[0].end, 'T.useEffect(()=>{const synced=event=>{const {entry,result,context}=event.detail;if(!h?.username||context.scopeId!==dt||context.username!==h.username)return;const message=n.find(item=>item.id===entry.chatMessage.id)||entry.chatMessage,state=FiscusChatState.entries.get(FiscusChatState.key(dt,h.username,message.id));if(state&&!["error","queued"].includes(state.phase))return;if(n.some(item=>item.replyTo===message.id&&item.requestId===message.requestId&&item.id.startsWith("reply:")&&!item.transient))return;dn(message.content,message,result)};window.addEventListener("fiscus:chat-synced",synced);return()=>window.removeEventListener("fiscus:chat-synced",synced)},[dt,h?.username,n]);');
+        insert(node.body.statements[0].end, 'T.useEffect(()=>{const cancel=event=>{const value=event.detail;if(value.scopeId===dt&&value.byId===h?.username&&n.findLast(item=>item.role==="user"&&item.byId===h.username)?.id===value.replyTo)dn("取消");};window.addEventListener("fiscus:cancel-draft",cancel);return()=>window.removeEventListener("fiscus:cancel-draft",cancel)},[dt,h?.username,n,Mt,Ht]);');
         insert(node.body.statements[0].end, 'T.useEffect(()=>{const resend=event=>{const value=event.detail;if(value.scopeId===dt&&value.username===h?.username)dn(value.message.content,value.message)};window.addEventListener("fiscus:resend-message",resend);return()=>window.removeEventListener("fiscus:resend-message",resend)},[dt,h?.username,n,Mt,Ht]);');
         insert(node.body.statements[0].end, 'fiscusContext.current={scopeId:dt,username:h?.username};T.useEffect(()=>{const changed=event=>{const value=event.detail;if(h?.username&&value?.scopeId===dt&&value?.username===h.username)o(items=>FiscusLedger.mergeExpenses(value.entry?.action==="delete"?items.filter(item=>item.id!==value.entry.expenseId):value.expense?[...items.filter(item=>item.id!==value.expense.id),value.expense]:items,dt,h.username))};window.addEventListener("fiscus:ledger-changed",changed);return()=>window.removeEventListener("fiscus:ledger-changed",changed)},[dt,h?.username]);const fiscusRestore=async item=>{if(Ht||item.scopeId!==dt||item.username!==h?.username)return;try{await FiscusLedger.saveMutation("restore",item.scopeId,item.id,undefined,item.expense);if(fiscusContext.current?.scopeId===item.scopeId&&fiscusContext.current?.username===item.username)o(items=>FiscusLedger.mergeExpenses([...items.filter(value=>value.id!==item.id),item.expense],dt,h.username));setFiscusUndo(items=>items.filter(value=>value.token!==item.token))}catch{f("未能保存撤销操作，请重试","error")}};');
         insert(node.body.statements[0].end, 'T.useEffect(()=>{if(!h?.username||!dt)return;let active=true;const merge=()=>FiscusLedger.refresh().then(()=>{if(active&&fiscusContext.current?.scopeId===dt&&fiscusContext.current?.username===h?.username)o(items=>FiscusLedger.mergeExpenses(items,dt,h.username))});const failed=event=>{if(event.detail.scopeId===dt&&event.detail.username===h?.username)f("同步失败3次，操作已保存在此设备，请检查网络或权限后重试","error")};window.addEventListener("fiscus:queue-changed",merge);window.addEventListener("fiscus:sync-failed",failed);merge();return()=>{active=false;window.removeEventListener("fiscus:queue-changed",merge);window.removeEventListener("fiscus:sync-failed",failed)}},[dt,h?.username]);');
@@ -295,7 +432,7 @@ function patchJavaScript(name, source) {
     }
     // A queued retry must reuse the key sent before a response was lost.
     if (name.startsWith('index-') && ts.isVariableDeclaration(node) && node.name.getText(parsed) === 'dn' && ts.isArrowFunction(node.initializer)) {
-      replace(node.initializer,'async(tt,previous,completedResult)=>FiscusRunChat({account:h,scopeId:dt,canWrite:!Ht,online:Mt,messages:n,setMessages:i,setLoading:d,refresh:te,refreshOther:H,pendingCounter:fiscusPendingReplies,contextRef:fiscusContext,onQueue:St},tt,previous,completedResult)'); return;
+      replace(node.initializer,'async(tt,previous,completedResult)=>FiscusRunChat({account:h,scopeId:dt,canWrite:!Ht,online:Mt,messages:n,setMessages:i,setLoading:d,refresh:te,refreshOther:H,applyExpenses:records=>o(current=>FiscusLedger.mergeExpenses([...new Map([...current,...records].map(entry=>[entry.id,entry])).values()],dt,h.username)),pendingCounter:fiscusPendingReplies,contextRef:fiscusContext,onQueue:St},tt,previous,completedResult)'); return;
     }
     let owner = node.parent;
     while (owner && !(ts.isVariableDeclaration(owner) && owner.name.getText(parsed) === 'dn')) owner = owner.parent;
@@ -332,6 +469,9 @@ function patchJavaScript(name, source) {
       if (name.startsWith('index-') && componentName === 'By' && node.text === '搜索商户、备注、金额…') { replace(node, '"搜索 / YYYY-MM"'); return; }
       if (name.startsWith('index-') && componentName === 'ky' && node.text === '输入收支，如「午饭花了30块」…') { replace(node, '"记一笔收支"'); return; }
       if (name.startsWith('index-') && componentName === 'ky' && node.text === '智能记账助手') { replace(node, '"记账助手"'); return; }
+      if (name.startsWith('index-') && componentName === 'J2' && node.text === 'hidden md:flex h-14 shrink-0 bg-card border-b items-center justify-between px-6') { replace(node, JSON.stringify('fiscus-wide-header ' + node.text)); return; }
+      if (name.startsWith('StatsSection-') && componentName === 'fs' && node.text === 'flex items-center gap-2 bg-card border rounded-xl px-3 py-2.5 mb-4') { replace(node, JSON.stringify('fiscus-period-control ' + node.text)); return; }
+      if (name.startsWith('StatsSection-') && componentName === 'fs' && node.text === 'h-full overflow-y-auto bg-background') { replace(node, JSON.stringify('fiscus-insights ' + node.text)); return; }
       if (name.startsWith('StatsSection-') && componentName === 'fs' && node.text === 'space-y-4') { replace(node, '"fiscus-insight-sections space-y-4"'); return; }
       if (name.startsWith('StatsSection-') && componentName === 'fs' && node.text === 'text-xs text-muted-foreground tabular-nums whitespace-nowrap flex-shrink-0') { replace(node, JSON.stringify('fiscus-category-amount ' + node.text)); return; }
       if (name.startsWith('StatsSection-') && componentName === 'fs' && node.text === 'text-xs text-muted-foreground/70 tabular-nums w-12 text-right flex-shrink-0') { replace(node, JSON.stringify('fiscus-category-share ' + node.text)); return; }
@@ -372,14 +512,21 @@ function patchJavaScript(name, source) {
     edits.push({ start: header + match.index, end: header + match.index + match[0].length, content: '[x,S]=T.useState(!0)' });
   }
   for (const edit of edits.sort((a, b) => b.start - a.start)) source = source.slice(0, edit.start) + edit.content + source.slice(edit.end);
+  if (name.startsWith('index-')) {
+    source = source.replace(/Te.current=([^;,]+?)\.timestamp(?=[:),])/g, 'Te.current=$1')
+      .replace('{before:nt,limit:gt}', '{before:nt.timestamp,beforeId:nt.id,limit:gt}')
+      .replace('i?.limit!=null&&l.set("limit",String(i.limit))', 'i?.beforeId&&l.set("beforeId",i.beforeId),i?.limit!=null&&l.set("limit",String(i.limit))');
+  }
   return source;
 }
 const assets = {};
 for (const [name, source] of Object.entries(sources)) assets[base + '/assets/' + name] = { contentType: name.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'text/css; charset=utf-8', body: name.endsWith('.js') ? patchJavaScript(name, source) : source };
 assets[base + '/ui.js'] = { contentType: 'application/javascript; charset=utf-8', body: bridge };
 assets[base + '/ui.css'] = { contentType: 'text/css; charset=utf-8', body: css };
+assets['/manifest.webmanifest'] = { contentType: 'application/manifest+json; charset=utf-8', body: await readFile(new URL('manifest.webmanifest', recovered), 'utf8') };
 let html = await readFile(new URL('index.html', recovered), 'utf8');
 html = html.replace(/\/assets\//g, base + '/assets/');
+html = html.replace(/\s*<script type="module" src="https:\/\/static\.cloudflareinsights\.com\/[^"]+"[^>]*><\/script>/, '');
 html = html.replace('<script type="module" crossorigin', '<script src="' + base + '/ui.js"></script>\n    <script type="module" crossorigin');
 html = html.replace('</head>', '<link rel="stylesheet" href="' + base + '/ui.css">\n  </head>');
 html = html.replace('initial-scale=1.0, viewport-fit=cover', 'initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content');

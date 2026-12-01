@@ -13,6 +13,14 @@ const chatText = '保存 · 午饭花了30块 · Keep my original message';
 const messages = [{ id: 'preserved', role: 'user', content: chatText, timestamp: 1 }];
 const expenses = [{ id: 'entry', amount: 30, category: 'Food', merchant: '保存', description: 'Lunch', date: new Date().toISOString().slice(0, 10), createdAt: 1 }];
 
+async function queue(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise(resolve => { const r = indexedDB.open('fiscus_offline', 1); r.onsuccess = () => resolve(r.result); });
+    const entries = await new Promise(resolve => { const r = db.transaction('queue').objectStore('queue').getAll(); r.onsuccess = () => resolve(r.result); });
+    db.close(); return entries;
+  });
+}
+
 async function fixture(t, engine) {
   const server = http.createServer(async (request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname;
@@ -286,13 +294,6 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
         db.close();
       }, entries);
     }
-    async function queue(page) {
-      return page.evaluate(async () => {
-        const db = await new Promise(resolve => { const r = indexedDB.open('fiscus_offline', 1); r.onsuccess = () => resolve(r.result); });
-        const entries = await new Promise(resolve => { const r = db.transaction('queue').objectStore('queue').getAll(); r.onsuccess = () => resolve(r.result); });
-        db.close(); return entries;
-      });
-    }
     async function waitQueueEmpty(page) {
       const deadline = Date.now() + 10000;
       while ((await queue(page)).length) { assert.ok(Date.now() < deadline, 'queue did not finish'); await page.waitForTimeout(50); }
@@ -332,7 +333,7 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
       });
       const input = page.locator('.fiscus-mobile .fiscus-composer input');
       await input.fill('Lunch 42'); await input.press('Enter');
-      await page.waitForFunction(() => document.body.textContent.includes('网络异常，已加入待同步队列'));
+      await page.locator('.fiscus-mobile .fiscus-composer-status').filter({hasText:'1 条待同步'}).waitFor();
       const entries = await queue(page); assert.equal(entries.length, 1);
       assert.equal(entries[0].clientMutationId, requests[0].idempotencyKey);
       assert.ok(requests[0].idempotencyKey.length >= 8);
@@ -347,7 +348,7 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
       await seedQueue(page, Array.from({ length: 50 }, (_, index) => pending('old-' + index)));
       const input = page.locator('.fiscus-mobile .fiscus-composer input');
       await input.fill('Lunch 99'); await input.press('Enter');
-      await page.waitForFunction(() => document.body.textContent.includes('当前离线，已加入待同步队列'));
+      await page.locator('.fiscus-mobile .fiscus-composer-status').filter({hasText:'51 条待同步'}).waitFor();
       const entries = await queue(page); assert.equal(entries.length, 51); assert.ok(entries.some(entry => entry.id === 'old-0'));
       await page.close();
     });
@@ -898,7 +899,16 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
         return route.fulfill({json:{success:true,message:body,supersededReplyId}});
       });
       await page.route('**/api/bootstrap',route=>route.fulfill({json:{success:true,account,family:null,expenses,chat:{messages:[...stored.values()].sort((a,b)=>a.timestamp-b.timestamp),hasMore:false}}}));
-      await page.route('**/api/voice-command',async route=>{calls++;if(calls===2)await gate;return route.fulfill({json:{success:true,message:calls===1?'First complete answer':'New complete answer'}});});
+      await page.route('**/api/voice-command', async route => {
+        calls++;
+        const message = route.request().postDataJSON().chatMessage;
+        stored.set(message.id, message);
+        if (calls === 2) {
+          stored.delete('reply:' + message.id);
+          await gate;
+        }
+        return route.fulfill({json:{success:true,message:calls===1?'First complete answer':'New complete answer'}});
+      });
       const input=page.locator('.fiscus-mobile .fiscus-composer input');await input.fill('Summarize spending');await input.press('Enter');
       await page.locator('.fiscus-mobile').getByText('First complete answer',{exact:true}).waitFor();
       const message=page.locator('.fiscus-mobile .fiscus-message-actions').filter({has:page.getByText('Summarize spending',{exact:true})});
@@ -958,16 +968,6 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
       assert.equal((await queue(page)).length,0);
       await page.close();
     });
-    await t.test('a rejected resend preparation never sends or queues another financial command', async () => {
-      const page=await open(390,844,{language:'en',messages:[...messages,{id:'protected-old-message',role:'user',byId:'tester',content:'Old coffee record',timestamp:2}]});let commands=0;
-      await page.route('**/api/chat/**',route=>route.fulfill({status:409,json:{success:false,error:'This attempt was superseded'}}));
-      await page.route('**/api/voice-command',route=>{commands++;return route.fulfill({json:{success:true,message:'Unexpected'}});});
-      const message=page.locator('.fiscus-mobile .fiscus-message-actions').filter({has:page.getByText('Old coffee record',{exact:true})});
-      await message.dispatchEvent('contextmenu');await page.getByRole('menuitem',{name:'Resend message',exact:true}).click();
-      await page.locator('.fiscus-mobile .fiscus-chat-request-status').getByText('Check Activity before adding another entry',{exact:true}).waitFor();
-      assert.equal(commands,0);assert.equal((await queue(page)).length,0);
-      await page.close();
-    });
     if (process.env.UI_SCREENSHOT_DIR) {
       const directory = process.env.UI_SCREENSHOT_DIR; await mkdir(directory, { recursive: true });
       for (const [width, height, language] of [[390, 844, 'zh'], [390, 844, 'en'], [1440, 900, 'en']]) {
@@ -977,3 +977,287 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
     }
   });
 }
+
+test('mobile records filters collapse and summaries remain compact', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(320, 568, {language:'en'});
+  await page.getByRole('button',{name:'Activity',exact:true}).click();
+  const mobile = page.locator('.fiscus-mobile');
+  const filters = mobile.locator('.fiscus-activity-filters');
+  assert.equal(await filters.evaluate(element => element.open), false);
+  const category = mobile.getByLabel('All categories', {exact:true});
+  const members = mobile.getByLabel('All members', {exact:true});
+  if (await category.count()) assert.equal(await category.isVisible(),false);
+  if (await members.count()) assert.equal(await members.isVisible(),false);
+  const tool = mobile.getByRole('button',{name:'New entry',exact:true});
+  const [filterBox, buttonBox] = await Promise.all([filters.locator(':scope > summary').boundingBox(), tool.boundingBox()]);
+  assert.ok(buttonBox.x > filterBox.x && Math.abs(buttonBox.y-filterBox.y)<5);
+  assert.match(await filters.locator(':scope > summary').innerText(), /🔍/);
+  assert.equal(await filters.getByLabel('Choose month').isVisible(), false);
+  await filters.locator(':scope > summary').click();
+  assert.equal(await mobile.locator('.fiscus-search input').isVisible(), true);
+  assert.equal(await filters.getByLabel('Choose month').isVisible(), true);
+  const summary = await mobile.locator('.fiscus-summary').evaluate(element => {
+    const outer = element.getBoundingClientRect();
+    return {height:outer.height, children:[...element.children].map(child=>getComputedStyle(child).backgroundColor)};
+  });
+  assert.ok(summary.height < 135);
+  assert.equal(new Set(summary.children.slice(1)).size, 3);
+  const nav = await page.locator('.fiscus-app nav').filter({visible:true}).boundingBox();
+  assert.ok(nav.height >= 50 && nav.height <= 52);
+  const buttons = await page.locator('.fiscus-app nav').filter({visible:true}).locator('button').evaluateAll(elements => elements.map(element=>element.getBoundingClientRect().height));
+  assert.ok(buttons.every(height=>Math.abs(height/nav.height-0.8)<0.05));
+  await page.getByRole('button',{name:'Insights',exact:true}).click();
+  const insight = mobile.locator('.fiscus-insight-totals');
+  if (await insight.count()) assert.ok((await insight.boundingBox()).height < 145);
+  assert.deepEqual(page.startupErrors,[]);
+});
+
+test('mobile subscription review requires an explicit billing day and undo appears at the top', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(320, 568, { language: 'en' });
+  let creates = 0;
+  await page.route('**/api/subscriptions**', route => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { success: true, items: [] } });
+    creates++;
+    const draft = route.request().postDataJSON();
+    assert.equal(draft.dayOfMonth, 11);
+    assert.equal(draft.amount, 25.5);
+    return route.fulfill({ json: { success: true, item: { ...draft, id: 'test-subscription' } } });
+  });
+  await page.getByRole('button', { name: 'Insights', exact: true }).click();
+  const tools = page.locator('.fiscus-mobile .fiscus-insight-tools');
+  await tools.locator('summary').click();
+  await tools.getByRole('button', { name: 'Subscriptions', exact: true }).click();
+  await tools.getByRole('button', { name: 'New subscription', exact: true }).click();
+  await tools.getByLabel('Subscription name', { exact: true }).fill('Test subscription');
+  await tools.getByLabel('Amount (¥)', { exact: true }).fill('25.50');
+  const review = tools.getByRole('button', { name: 'Review subscription', exact: true });
+  assert.equal(await review.isEnabled(), false);
+  await tools.getByLabel('Monthly billing day', { exact: true }).selectOption('11');
+  await review.click();
+  await tools.getByText(/First posting date/).waitFor();
+  assert.equal(creates, 0);
+  await tools.getByRole('button', { name: 'Back to edit', exact: true }).click();
+  assert.equal(await tools.getByLabel('Monthly billing day', { exact: true }).inputValue(), '11');
+  await review.click();
+  await tools.getByRole('button', { name: 'Confirm subscription', exact: true }).click();
+  await tools.getByText('Test subscription', { exact: true }).waitFor();
+  assert.equal(creates, 1);
+
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  const row = page.locator('.fiscus-mobile .fiscus-entry-row').first();
+  await row.locator('.fiscus-record-menu > summary').click();
+  await row.getByRole('button', { name: 'Delete entry', exact: true }).click();
+  await row.getByRole('button', { name: 'Confirm deletion', exact: true }).click();
+  const undo = page.locator('.fiscus-undo-toast');
+  await undo.waitFor();
+  const bounds = await undo.boundingBox();
+  assert.ok(bounds.y >= 0 && bounds.y < 80);
+  assert.deepEqual(page.startupErrors, []);
+});
+
+test('category details group matching projects and show individual records on expansion', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(320, 568, { language: 'en', expenses: [
+    { ...expenses[0], id: 'dinner-one', byId: 'tester', merchant: '晚饭', description: 'First restaurant', amount: 35.2, category: 'Food & Dining' },
+    { ...expenses[0], id: 'dinner-two', byId: 'alex', by: 'Alex', merchant: ' 晚饭 ', description: 'Second restaurant', amount: 42.8, category: 'Food & Dining' },
+    { ...expenses[0], id: 'dinner-three', byId: 'mei', by: 'Mei', merchant: '晚饭', amount: 10, category: 'Food & Dining' },
+    { ...expenses[0], id: 'dinner-four', byId: 'alex', by: 'Alex', merchant: '晚饭', amount: 5, category: 'Food & Dining' },
+    { ...expenses[0], id: 'lunch', merchant: '午饭', amount: 12, category: 'Food & Dining' },
+    { ...expenses[0], id: 'other', merchant: '晚饭', amount: 50, category: 'Shopping' },
+  ] });
+  await page.getByRole('button', { name: 'Insights', exact: true }).click();
+  await page.locator('.fiscus-mobile .fiscus-category-row').filter({ hasText: 'Food & Dining' }).locator('span[role=button]').click();
+  const group = page.locator('.fiscus-category-project');
+  const summary = group.locator('summary');
+  assert.deepEqual(page.startupErrors, []);
+  await summary.waitFor();
+  assert.equal(await group.count(), 1);
+  assert.match(await summary.innerText(), /晚饭/);
+  assert.match(await summary.innerText(), /4 entries/);
+  assert.match(await summary.innerText(), /¥93\.00/);
+  const badges = summary.locator('.fiscus-project-avatar');
+  assert.equal(await badges.count(), 3);
+  assert.equal(await badges.last().innerText(), '…');
+  assert.ok((await badges.nth(1).boundingBox()).y > (await badges.first().boundingBox()).y);
+  const icon = await summary.locator('svg').first().innerHTML();
+  const entries = group.locator('.fiscus-category-project-entries');
+  assert.equal(await entries.isVisible(), false);
+  await summary.click();
+  assert.equal(await entries.isVisible(), true);
+  assert.equal(await entries.locator('svg').first().innerHTML(), icon);
+  assert.match(await entries.innerText(), /35\.20/);
+  assert.match(await entries.innerText(), /42\.80/);
+  assert.doesNotMatch(await entries.innerText(), /50\.00/);
+  await summary.click();
+  assert.equal(await entries.isVisible(), false);
+  assert.deepEqual(page.startupErrors, []);
+});
+
+test('category details dialog and expanded project keep long lists inside the viewport', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const entries = Array.from({ length: 32 }, (_, index) => ({
+    ...expenses[0], id: 'long-category-' + index, category: 'Food & Dining',
+    merchant: index < 16 ? '晚饭' : '项目 ' + index,
+  }));
+  const page = await open(320, 568, { language: 'en', expenses: entries });
+  await page.getByRole('button', { name: 'Insights', exact: true }).click();
+  await page.locator('.fiscus-mobile .fiscus-category-row').filter({ hasText: 'Food & Dining' }).locator('span[role=button]').click();
+  const dialog = page.locator('.fiscus-category-dialog');
+  const summary = dialog.locator('.fiscus-category-project > summary');
+  const overlay = page.getByRole('dialog', { name: /Details/ });
+  await overlay.waitFor();
+  // A transformed, clipped ancestor must not become the overlay's containing block.
+  await overlay.evaluate(element => {
+    element.parentElement.style.transform = 'translateY(200px)';
+    element.parentElement.style.overflow = 'hidden';
+  });
+  const close = overlay.getByRole('button', { name: 'Close', exact: true });
+  await summary.click();
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 568);
+  for (const selector of ['.fiscus-category-list']) {
+    const scroll = await dialog.locator(selector).evaluate(element => {
+      element.scrollTop = 80;
+      return { top: element.scrollTop, scrollable: element.scrollHeight > element.clientHeight };
+    });
+    assert.ok(scroll.scrollable && scroll.top > 0);
+  }
+  const nestedScroll = await dialog.locator('.fiscus-category-project-entries').evaluate(element => {
+    element.scrollTop = 80;
+    return { top: element.scrollTop, height: element.clientHeight, scroll: element.scrollHeight };
+  });
+  assert.equal(nestedScroll.top, 0);
+  assert.equal(nestedScroll.height, nestedScroll.scroll);
+  const closeBounds = await close.boundingBox();
+  assert.ok(closeBounds.y >= 0 && closeBounds.y + closeBounds.height <= 568);
+  const selector = '.fiscus-category-overlay';
+  await close.evaluate((button, selector) => {
+    window.categoryCloseFrame = new Promise(resolve => {
+      button.addEventListener('click', () => requestAnimationFrame(() => {
+        resolve(document.querySelector(selector) === null);
+      }), { once: true });
+    });
+  }, selector);
+  await close.click();
+  assert.equal(await page.evaluate(() => window.categoryCloseFrame), true);
+  assert.deepEqual(page.startupErrors, []);
+});
+
+test('a rejected combined resend never retries or queues the financial command', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page=await open(390,844,{language:'en',messages:[...messages,{id:'protected-old-message',role:'user',byId:'tester',content:'Old coffee record',timestamp:2}]});let commands=0;
+  await page.route('**/api/voice-command', route => {
+    commands++;
+    const body = route.request().postDataJSON();
+    assert.equal(body.chatMessage.id, 'protected-old-message');
+    assert.equal(body.resend, true);
+    return route.fulfill({status:409,json:{success:false,error:'This attempt was superseded'}});
+  });
+  const message=page.locator('.fiscus-mobile .fiscus-message-actions').filter({has:page.getByText('Old coffee record',{exact:true})});
+  await message.dispatchEvent('contextmenu');await page.getByRole('menuitem',{name:'Resend message',exact:true}).click();
+  await page.locator('.fiscus-mobile .fiscus-chat-request-status').getByText('Check Activity before adding another entry',{exact:true}).waitFor();
+  assert.equal(commands,1);assert.equal((await queue(page)).length,0);
+  await page.close();
+});
+
+test('server-confirmed chat reply needs no separate save request', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(390, 844, { language:'en' });
+  let replyPosts = 0;
+  await page.route('**/api/chat/**', route => {
+    if (route.request().method() === 'POST') replyPosts++;
+    return route.fulfill({ json:{ success:true, messages } });
+  });
+  await page.route('**/api/voice-command', route => route.fulfill({
+    json:{ success:true, replySaved:true, message:'Reply saved by Worker' },
+  }));
+  const input = page.locator('.fiscus-mobile .fiscus-composer input');
+  await input.fill('Coffee 25');
+  await input.press('Enter');
+  await page.getByText('Reply saved by Worker',{exact:true}).filter({visible:true}).waitFor();
+  await page.waitForTimeout(100);
+  assert.equal(replyPosts,0);
+  assert.deepEqual(page.startupErrors,[]);
+});
+
+test('chat preview becomes the final receipt in the same bubble', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(320, 568, { language: 'en' });
+  await page.evaluate(() => {
+    const fetchOriginal = window.fetch;
+    const encode = value => new TextEncoder().encode(JSON.stringify(value) + '\n');
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith('/api/voice-command')) return fetchOriginal(input, init);
+      return Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encode({type:'prepared'}));
+          controller.enqueue(encode({type:'parsed',preview:{merchant:'Test receipt',amount:25}}));
+          window.finishTestReceipt = () => {
+            controller.enqueue(encode({type:'result',status:200,result:{success:true,replySaved:true,message:'Test receipt confirmed',
+              commandKind:'ADD_EXPENSE',data:{expense:{id:'new-receipt',merchant:'Test receipt',amount:25,date:'2026-11-30',category:'Food & Dining'}}}}));
+            controller.close();
+          };
+        },
+      }),{headers:{'Content-Type':'application/x-ndjson'}}));
+    };
+  });
+  const input = page.locator('.fiscus-mobile .fiscus-composer input');
+  await input.fill('Test receipt 25');
+  await input.press('Enter');
+  const bubble = page.locator('.fiscus-mobile .fiscus-message-actions').filter({hasText:'Test receipt ¥25 ·'});
+  await bubble.waitFor();
+  await bubble.evaluate(node => { window.testReceiptBubble = node; });
+  await page.evaluate(() => window.finishTestReceipt());
+  const final = page.locator('.fiscus-mobile .fiscus-message-actions').filter({hasText:'Test receipt confirmed'});
+  await final.waitFor();
+  assert.equal(await final.evaluate(node => node === window.testReceiptBubble), true);
+  assert.equal(await final.getByRole('button',{name:'View record',exact:true}).count(),0);
+  assert.deepEqual(page.startupErrors, []);
+});
+
+test('Activity restores a saved scroll position with sticky daily headings', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const entries = Array.from({length:34}, (_, index) => ({
+    ...expenses[0], id:'activity-scroll-'+index, merchant:'Scroll fixture '+index,
+    date:'2026-10-' + String(28-Math.floor(index/4)).padStart(2,'0'), createdAt:100-index,
+  }));
+  const page = await open(390, 620, { language:'en', expenses:entries });
+  const activity = page.getByRole('button',{name:'Activity',exact:true});
+  await activity.click();
+  const scroller = page.locator('.fiscus-mobile .fiscus-activity-scroll');
+  await scroller.locator('.fiscus-activity-date').first().waitFor();
+  assert.ok(await scroller.locator('.fiscus-activity-date').count() > 1);
+  assert.equal(await scroller.locator('.fiscus-activity-date').first().evaluate(el=>getComputedStyle(el).position),'sticky');
+  await scroller.evaluate(el=>{el.scrollTop=150;});
+  await page.waitForFunction(() => Object.keys(sessionStorage).some(key=>key.startsWith('fiscus:activity-position:') && JSON.parse(sessionStorage.getItem(key)).top>=100));
+  const before = await scroller.evaluate(el=>el.scrollTop);
+  await page.getByRole('button',{name:'Insights',exact:true}).click();
+  await activity.click();
+  await scroller.waitFor();
+  await page.waitForFunction(previous => {
+    const scroll = document.querySelector('.fiscus-mobile .fiscus-activity-scroll');
+    return scroll && Math.abs(scroll.scrollTop - previous) < 3;
+  }, before);
+  assert.deepEqual(page.startupErrors,[]);
+});
+
+test('chat shows reconnecting inline and clears it when the socket returns', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const page = await open(390, 844, { language:'en', mockSync:true });
+  const status = page.locator('.fiscus-mobile .fiscus-composer-status');
+  await page.evaluate(() => {
+    const socket = window.__testSockets.at(-1);
+    socket.onopen();
+    socket.readyState = WebSocket.CLOSED;
+    socket.onclose();
+  });
+  await status.getByText('Reconnecting',{exact:true}).waitFor();
+  await page.evaluate(() => {
+    const socket = window.__testSockets.at(-1);
+    socket.readyState = WebSocket.OPEN;
+    socket.onopen();
+  });
+  await status.waitFor({state:'hidden'});
+});

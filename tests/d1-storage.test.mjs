@@ -212,6 +212,7 @@ test('viewer roles survive migration and cannot be changed by another viewer', a
 });
 
 test('recurring alarms recover their scope after restart, write D1 history and deduplicate charges', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-15T04:00:00Z') });
   const db = await sqliteDatabase(t);
   const ctx = legacyContext('alarm-object');
   const env = { DB: db, APP_STORAGE_MODE: 'd1' };
@@ -249,4 +250,54 @@ test('old backup restore cannot overwrite current accounts or resurrect financia
   assert.deepEqual(await memory.getExpenses(), []);
   ctx.assertUnchanged();
   financeCtx.assertUnchanged();
+});
+
+test('cron recovers non-first-day charges in UTC+8 and never bills before creation', async t => {
+  const db = await sqliteDatabase(t);
+  const { catchUpDueSubscriptions } = await loadWorker('worker/recovered/live-backend.mjs');
+  const scope = 'user_subscription_test';
+  const context = legacyContext('subscription-test-object');
+  const env = { DB: db, APP_STORAGE_MODE: 'd1' };
+  const memory = new FinanceMemory(context, env);
+  await memory.migrateToD1(scope);
+  let sweeps = 0;
+  env.FINANCE_MEMORY = {
+    idFromName(name) { assert.equal(name, scope); return name; },
+    get() { return { async catchUpSubscriptions(at) { sweeps++; await memory.catchUpSubscriptions(at); } }; },
+  };
+  const insert = db.prepare('INSERT INTO recurring_expenses (id,scope,name,amount,category,day_of_month,active,created_at) VALUES (?,?,?,?,?,?,1,?)');
+  await insert.bind('eleventh', scope, 'Monthly charge', 9, 'Other', 11, Date.parse('2026-02-01T00:00:00Z')).run();
+  await insert.bind('month-end', scope, 'End of month', 15, 'Other', 31, Date.parse('2026-02-01T00:00:00Z')).run();
+  await insert.bind('too-late', scope, 'Created after due date', 20, 'Other', 5, Date.parse('2026-02-10T00:00:00Z')).run();
+
+  const overdue = Date.parse('2026-02-10T16:02:00Z');
+  await catchUpDueSubscriptions(env, overdue - 3 * 60_000);
+  assert.equal(sweeps, 0);
+  await catchUpDueSubscriptions(env, overdue);
+  await catchUpDueSubscriptions(env, overdue);
+  assert.equal(sweeps, 1);
+
+  const lastDay = Date.parse('2026-02-27T16:05:00Z');
+  await catchUpDueSubscriptions(env, lastDay);
+  await catchUpDueSubscriptions(env, lastDay);
+  assert.equal(sweeps, 2);
+  assert.deepEqual((await db.prepare('SELECT id,date FROM expenses ORDER BY date').all()).results, [
+    { id: 'sub-eleventh-2026-02', date: '2026-02-11' },
+    { id: 'sub-month-end-2026-02', date: '2026-02-28' },
+  ]);
+  assert.equal(await context.storage.getAlarm(), null);
+  assert.equal(memory.getNextOccurrence(new Date(overdue)).toISOString(), '2026-02-10T16:05:00.000Z');
+  await context.storage.setAlarm(lastDay);
+  await new FinanceMemory(context, env).bindScope(scope);
+  assert.equal(await context.storage.getAlarm(), lastDay, 'a cold restart preserves the existing alarm');
+});
+
+test('backup snapshots only write changed keys', async t => {
+  const db = await sqliteDatabase(t);
+  const { writeDoStorageBackup } = await loadWorker('worker/recovered/live-backend.mjs');
+  assert.equal((await writeDoStorageBackup(db, 'FinanceMemory', 'test', { state: 1 }, 1)).changed, 1);
+  assert.equal((await writeDoStorageBackup(db, 'FinanceMemory', 'test', { state: 1 }, 2)).changed, 0);
+  assert.equal((await db.prepare('SELECT updated_at FROM do_backups').first()).updated_at, 1);
+  assert.equal((await writeDoStorageBackup(db, 'FinanceMemory', 'test', { state: 2 }, 3)).changed, 1);
+  assert.equal((await db.prepare('SELECT updated_at FROM do_backups').first()).updated_at, 3);
 });

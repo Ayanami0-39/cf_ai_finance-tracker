@@ -15,7 +15,7 @@
 	"vars": { "APP_STORAGE_MODE": "d1" },
 	"triggers": { "crons": ["23 */2 * * *"] },
 	"observability": {
-		"enabled": true
+		"enabled": false
 	},
 	"ai": {
 		"binding": "AI"

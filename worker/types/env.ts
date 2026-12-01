@@ -3,7 +3,12 @@ import type { UserRegistry } from '../durable-objects/UserRegistry';
 
 export interface Env {
   AI: Ai;
-  AI_PROVIDER?: 'cloudflare' | 'deepseek';
+  CHAT_AGENT_MODE?: string;
+  CHAT_AGENT_QUERIES?: string;
+  AI_TASK_TOKEN_BUDGETS?: string;
+  AI_SUCCESS_LOG_RATE?: string;
+  AI_PROVIDER?: 'cloudflare' | 'deepseek' | 'openrouter';
+  OPENROUTER_API_KEY?: string;
   "DEEPSEEK-API-KEY"?: string;
   FINANCE_MEMORY: DurableObjectNamespace<FinanceMemory>;
   USER_REGISTRY: DurableObjectNamespace<UserRegistry>;

@@ -31,7 +31,7 @@ export class FinanceMemory extends DurableObject<Env> {
   broadcastChange(event: Record<string, unknown>): void;
   scheduleNextAlarm(): Promise<void>;
   getNextOccurrence(reference?: Date): Date;
-  alarm(): Promise<void>;
+  alarm(reference?: Date, daily?: boolean): Promise<void>;
   extractScope(): string;
   addExpense(expense: Expense): Promise<void>;
   getExpenses(): Promise<Expense[]>;
@@ -71,5 +71,27 @@ declare const worker: {
 };
 export default worker;
 
-export function executeVoiceCommand(request: Request, env: Env): Promise<Response>;
+export type VerifiedCommandAccess = {
+  commandRole?: string;
+  ok: true;
+  scope: string;
+  account: { username: string; scopeId: string; displayName: string };
+};
+export type ParsedCommandPreview = (preview: { amount: number; merchant: string; count?: number }) => void | Promise<void>;
+export function commandExpenseLookup(db: D1Database, scope: string, key: string): D1PreparedStatement;
+export function rowToExpense(row: Record<string, unknown>): Expense;
+export function d1GetExpenseById(db: D1Database, scope: string, id: string): Promise<Expense | null>;
+export type CommandExecution = {
+  existingExpense: Record<string, unknown> | null;
+  agent?: {
+    plan(input: string, date: string): Promise<import('../ai/chat-agent').AgentPlan>;
+    resolveLatest(): Promise<Expense[]>;
+  };
+  beforeMutation: Promise<void>;
+  prepareExpenseReceipt?: (expenseId: string, result: { status: number; body: Record<string, unknown> }) => D1PreparedStatement[];
+  expenseReceiptCommitted?: (replySaved: boolean) => void;
+  deferAudit?: (task: Promise<void>) => void;
+};
+export function commandReplyStatement(db: D1Database, auth: VerifiedCommandAccess, user: Record<string, unknown>, result: { body: Record<string, unknown> }): D1PreparedStatement | undefined;
+export function executeVoiceCommand(request: Request, env: Env, verifiedAccess: VerifiedCommandAccess, onParsed?: ParsedCommandPreview, command?: CommandExecution): Promise<Response>;
 export function detectFastIntent(input: string): string | null;

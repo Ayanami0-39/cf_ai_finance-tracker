@@ -25,6 +25,10 @@ ORIGIN = 'https://cf-ai-finance-tracker.ayanamiaqa.workers.dev'
 FINANCE = '9bf083ea87b64d0eb2b277cf49cfa10e'
 REGISTRY = '5ee0667cffb54b51b773681cb9e2d8b3'
 MIGRATION = '20261008_d1_app_storage.sql'
+SYNC_MIGRATION = '20261130_chat_sync_and_retry.sql'
+MONTH_MIGRATION = '20261130_monthly_snapshots.sql'
+VIEW_MIGRATION = '20261130_versioned_views.sql'
+LATEST_MIGRATIONS = [MIGRATION, SYNC_MIGRATION, MONTH_MIGRATION, VIEW_MIGRATION]
 EXPECTED_HISTORY = ['0001_expenses.sql', '0002_recurring.sql', '0003_budgets_audit.sql', '0004_consistency_features.sql', '0005_backup_dedup.sql', '0006_do_backups.sql']
 SECRET = 'STORAGE_MIGRATION_TOKEN'
 
@@ -38,6 +42,10 @@ def digest(value):
 
 
 class Deployment:
+    chat_agent_mode = None
+    agent_queries = None
+    reduce_logs = False
+
     def __init__(self, directory):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -117,7 +125,18 @@ class Deployment:
         settings = self.settings()
         bindings = [b for b in settings['bindings'] if b['type'] not in ['secret_text', 'secret_key'] and b['name'] != 'APP_STORAGE_MODE']
         bindings.append({'type': 'plain_text', 'name': 'APP_STORAGE_MODE', 'text': mode})
+        if self.chat_agent_mode is not None:
+            bindings = [binding for binding in bindings if binding['name'] != 'CHAT_AGENT_MODE']
+            bindings.append({'type': 'plain_text', 'name': 'CHAT_AGENT_MODE', 'text': self.chat_agent_mode})
         metadata = {k: settings[k] for k in ['compatibility_date', 'compatibility_flags', 'usage_model', 'tail_consumers', 'logpush', 'observability', 'placement', 'tags'] if k in settings}
+        if self.agent_queries is not None:
+            bindings = [binding for binding in bindings if binding['name'] != 'CHAT_AGENT_QUERIES']
+            bindings.append({'type': 'plain_text', 'name': 'CHAT_AGENT_QUERIES', 'text': self.agent_queries})
+        if self.reduce_logs:
+            bindings = [binding for binding in bindings if binding['name'] != 'AI_SUCCESS_LOG_RATE']
+            bindings.append({'type': 'plain_text', 'name': 'AI_SUCCESS_LOG_RATE', 'text': '0.1'})
+            observability = metadata.setdefault('observability', {})
+            observability.setdefault('logs', {})['invocation_logs'] = False
         metadata.update(main_module='index.js', bindings=bindings, keep_bindings=['secret_text', 'secret_key'], keep_assets=True)
         boundary = 'finance-' + secrets.token_hex(24)
         parts = []
@@ -131,6 +150,11 @@ class Deployment:
         current_mode = next((b.get('text') for b in current['bindings'] if b['name'] == 'APP_STORAGE_MODE'), None)
         if current_mode != mode:
             raise RuntimeError('Storage mode verification failed')
+        if self.chat_agent_mode is not None and not any(
+            binding['name'] == 'CHAT_AGENT_MODE' and binding.get('text') == self.chat_agent_mode
+            for binding in current['bindings']
+        ):
+            raise RuntimeError('Chat agent mode verification failed')
         return result
 
     def admin(self, payload=None):
@@ -169,7 +193,7 @@ class Deployment:
     def run(self, code):
         print('Validating existing bindings and migration history.', flush=True)
         local_history = sorted(path.name for path in (ROOT / 'migrations').glob('*.sql'))
-        if local_history != EXPECTED_HISTORY + [MIGRATION]:
+        if local_history != EXPECTED_HISTORY + LATEST_MIGRATIONS:
             raise RuntimeError('Unreviewed local migrations present; refusing production schema changes')
         initial = self.settings()
         domains = self.api(self.base + '/workers/domains')
@@ -184,7 +208,7 @@ class Deployment:
             self.save('original-schedules.json', schedules)
             self.save('original-worker.multipart', self.api(self.script, raw=True))
         history = [r['name'] for r in self.query('SELECT name FROM d1_migrations ORDER BY id')]
-        if history not in [EXPECTED_HISTORY, EXPECTED_HISTORY + [MIGRATION]]:
+        if history not in [EXPECTED_HISTORY + LATEST_MIGRATIONS[:count] for count in range(len(LATEST_MIGRATIONS) + 1)]:
             raise RuntimeError('Unexpected migration history; refusing to apply schema')
         if mode == 'legacy':
             raw = self.api(self.script, raw=True)
@@ -194,8 +218,12 @@ class Deployment:
             if len(modules) != 1 or hashlib.sha256(modules[0]).hexdigest() != '55af2823c11a0c5a973226c2a629cc3a0a59d3a92aaa1d6c30b7ee26f0b441da':
                 raise RuntimeError('Live backend has changed since recovery; compare newer source before deploying')
         if mode == 'd1':
-            print('D1 already active: backing up before backend-only update.', flush=True)
+            print('D1 already active: backing up before the update.', flush=True)
             self.export('before-update.sql')
+            if history != EXPECTED_HISTORY + LATEST_MIGRATIONS:
+                self.command(['node', 'node_modules/wrangler/bin/wrangler.js', 'd1', 'migrations', 'apply', 'finance-tracker-db', '--remote', '--config', 'wrangler.jsonc'])
+            if [r['name'] for r in self.query('SELECT name FROM d1_migrations ORDER BY id')] != EXPECTED_HISTORY + LATEST_MIGRATIONS:
+                raise RuntimeError('Additive migration history verification failed')
             self.upload(code, 'd1')
             if self.api(self.script + '/schedules') != schedules:
                 raise RuntimeError('Cron schedule changed unexpectedly')
@@ -214,10 +242,10 @@ class Deployment:
             before = self.export('before-migration.sql')
             self.save('before-fingerprints.json', before)
             print('Full D1 backup downloaded and restored successfully in memory.', flush=True)
-        if history == EXPECTED_HISTORY:
-            # History was read from D1. Wrangler applies only the single additive migration.
+        if history != EXPECTED_HISTORY + LATEST_MIGRATIONS:
+            # Wrangler applies only the pending additive migrations.
             self.command(['node', 'node_modules/wrangler/bin/wrangler.js', 'd1', 'migrations', 'apply', 'finance-tracker-db', '--remote', '--config', 'wrangler.jsonc'])
-        if [r['name'] for r in self.query('SELECT name FROM d1_migrations ORDER BY id')] != EXPECTED_HISTORY + [MIGRATION]:
+        if [r['name'] for r in self.query('SELECT name FROM d1_migrations ORDER BY id')] != EXPECTED_HISTORY + LATEST_MIGRATIONS:
             raise RuntimeError('Additive migration history verification failed')
         print('Entering brief maintenance phase; original data stays intact.', flush=True)
         self.upload(code, 'migration')
@@ -287,13 +315,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', default='dist/cf_ai_finance_tracker/index.js')
     parser.add_argument('--backup-dir', help='Private backup directory; defaults outside the repository')
+    parser.add_argument('--chat-agent-mode', help='legacy, agent, or comma-separated account usernames for rollout')
+    parser.add_argument('--reduce-logs', action='store_true', help='Disable invocation logs and sample successful AI calls at 10 percent')
+    parser.add_argument('--agent-queries', choices=['0', '1'], help='Enable or roll back DeepSeek ledger query planning')
     args = parser.parse_args()
     code = (ROOT / args.bundle).read_bytes()
     if b'APP_STORAGE_MODE' not in code or b'UserRegistry' not in code or b'FinanceMemory' not in code:
         raise RuntimeError('Expected merged backend bundle not found')
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     directory = Path(args.backup_dir) if args.backup_dir else ROOT.parent / 'scratch' / ('finance-cutover-' + timestamp)
-    Deployment(directory).run(code)
+    deployment = Deployment(directory)
+    deployment.chat_agent_mode = args.chat_agent_mode
+    deployment.reduce_logs = args.reduce_logs
+    deployment.agent_queries = args.agent_queries
+    deployment.run(code)
 
 
 if __name__ == '__main__':

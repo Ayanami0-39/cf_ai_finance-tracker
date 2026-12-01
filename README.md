@@ -352,19 +352,45 @@ review rather than automatic replay. Retry dates use the original message time.
 Offline chat replies are persisted after sync, and background snapshots are merged
 by attempt and account/scope identity so they cannot bring back a superseded reply.
 
-Monthly/weekly summaries and financial answers use DeepSeek when `DEEPSEEK-API-KEY`
-is present. Transaction parsing, intent classification, deletion matching and
-subscription commands stay on Workers AI by default. These requests carry an
-internal analysis marker; the marker is never forwarded to the provider.
-To explicitly opt into the official DeepSeek chat-completions endpoint, set Worker
-variable `AI_PROVIDER=deepseek` and secret `DEEPSEEK-API-KEY`. The model verified with this account's
-`/models` response is `deepseek-flash`. The key remains server-side; adding it to a
-frontend environment file would expose it. An unset provider or `AI_PROVIDER=cloudflare` keeps record commands on Workers AI.
-Without the DeepSeek secret, all calls use Workers AI. No database migration or new API route is
-required. DeepSeek requests disable thinking, cap output at 600 tokens (retaining smaller
-classification/query limits), and abort after 12 seconds. Existing local parsing and
-report fallbacks handle provider failures without an additional slow AI request.
-Provider timing logs contain only model, duration and HTTP status.
+The server-side `DEEPSEEK-API-KEY` secret selects the official DeepSeek API with
+`deepseek-flash` by default. DeepSeek uses low reasoning effort without disabling thinking.
+Intent and transaction prompts request JSON mode. The Worker validates the final JSON
+against the task's field schema and discards reasoning text. `AI_PROVIDER=openrouter`
+with `OPENROUTER_API_KEY` selects the optional OpenRouter path with JSON Schema
+requests. `AI_PROVIDER=cloudflare` selects Workers AI for record commands.
+Intent classification waits up to 30 seconds and other calls up to 12 seconds.
+Existing local fallbacks handle provider failures.
+
+Online chat sends independent messages concurrently. For DeepSeek prefix cache
+reuse, prompts place stable rules and examples first, followed by any request
+context and the user's message at the end. Provider logs include timing, HTTP
+status, and cache hit/miss token counts when the provider returns them.
+
+The chat agent uses a single DeepSeek JSON-mode call (30-second deadline) to
+plan complete entries, ask for a missing amount, or recognize a correction to the
+previous chat transaction. It keeps independent commands concurrent. An amount reply goes through DeepSeek with the preceding draft. The Worker checks
+that the amount matches the user input before completing the draft.
+Corrections resolve against the authenticated user's messages in the current
+ledger and use the existing expense edit and audit path. Subscriptions, queries
+and deletion execution use the existing handlers.
+
+`CHAT_AGENT_MODE` is a Worker binding. Set it to a comma-separated list of
+account usernames for a personal-ledger pilot, `agent` for all ledgers, or
+`legacy` to roll new requests back to the existing flow. The deployment script
+accepts `--chat-agent-mode`. Both flows share durable command receipts. The agent
+requires no database migration.
+
+Chat history uses a timestamp and ID cursor. Connected devices can refresh an
+individual expense when a WebSocket event names it. During disconnection the
+client checks an authenticated version endpoint and reconciles only after a
+change or a reconnect. Scheduled backups still check every scope and only write
+keys with new content. Subscription catch-up keeps its existing schedule.
+
+Use `AI_TASK_TOKEN_BUDGETS` to trial per-task output limits, for example
+`intent=768,expense=1024`. The default is 2048 tokens. Provider logs include
+completion and reasoning tokens when available and label truncation. Deploy
+with `--reduce-logs` to sample successful provider calls at 10% and disable
+Cloudflare invocation logs while preserving application error logs.
 
 On October 9, 2026, two synthetic tests per provider using the app's actual prompts
 measured chat classification plus parsing at 1.77–2.15 seconds on DeepSeek versus
