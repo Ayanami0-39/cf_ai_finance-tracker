@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chromium } from 'playwright';
+
+test('demo records stay in the originating browser and never call an API', async t => {
+  const html = await readFile(new URL('../../frontend/demo/index.html', import.meta.url));
+  const requests = [];
+  const server = http.createServer((req, res) => { requests.push(req.url); res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}); res.end(html); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch(existsSync('/usr/bin/chromium') ? {executablePath:'/usr/bin/chromium',args:['--no-sandbox']} : {});
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); });
+  const a = await browser.newContext({viewport:{width:320,height:700}}), b = await browser.newContext();
+  const page = await a.newPage(), other = await b.newPage();
+  const url = `http://127.0.0.1:${server.address().port}/demo`;
+  await page.goto(url); await other.goto(url);
+  assert.equal(await page.locator('.item').count(), 3);
+  await page.getByLabel('项目').fill('独立测试');
+  await page.getByLabel('金额（元）').fill('18.50');
+  await page.getByRole('button',{name:'添加记录'}).click();
+  assert.equal(await page.getByText('独立测试').count(), 1);
+  assert.equal(await other.getByText('独立测试').count(), 0);
+  await page.reload(); assert.equal(await page.getByText('独立测试').count(), 1);
+  await page.getByRole('button',{name:'删除 独立测试'}).click();
+  assert.equal(await page.getByText('独立测试').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  assert.ok(requests.every(path => path === '/demo' || path === '/favicon.ico'), JSON.stringify(requests));
+});

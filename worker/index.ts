@@ -7,6 +7,7 @@ import { FinanceMemory } from './durable-objects/FinanceMemory';
 import { UserRegistry } from './durable-objects/UserRegistry';
 import { migrationComplete } from './db/legacy-migration';
 import { uiAssets, uiHtml } from './generated/ui-assets';
+import { demoHtml } from './generated/demo-page';
 
 export { FinanceMemory, UserRegistry };
 
@@ -161,6 +162,13 @@ admin.post('/api/admin/storage-migration', async (c) => {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    if ((pathname === '/demo' || pathname === '/demo/') && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : demoHtml, { headers: {
+        'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+      } });
+    }
     if (pathname === '/manifest.webmanifest' && (request.method === 'GET' || request.method === 'HEAD')) {
       const asset = uiAssets[pathname];
       return new Response(request.method === 'HEAD' ? null : asset.body, {

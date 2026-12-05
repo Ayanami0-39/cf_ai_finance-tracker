@@ -2288,7 +2288,7 @@ button:disabled{opacity:.55;cursor:wait}
 <button id="b" type="submit">解锁</button>
 <div class="err" id="e"></div>
 </form>
-<p class="tip">解锁一次后长期有效，无需重复输入</p>
+<p class="tip">解锁一次后长期有效，无需重复输入<br><a href="/demo" style="color:#a7d8b8">无需登录，体验账本 →</a></p>
 </div>
 <script>
 var f=document.getElementById('f'),p=document.getElementById('p'),b=document.getElementById('b'),e=document.getElementById('e');
