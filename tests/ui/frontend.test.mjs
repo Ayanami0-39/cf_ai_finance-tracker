@@ -245,14 +245,8 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
         const page = await open(width, 844, { language: 'en', expenses: history });
         await page.getByRole('button', { name: 'Insights', exact: true }).click();
         const header = page.locator('.fiscus-mobile .fiscus-stats-header');
-        await header.getByRole('heading', { name: 'Financial overview', exact: true }).waitFor();
-        assert.equal(await header.locator('p').count(), 0);
-        const positions = await header.evaluate(element => {
-          const title = element.querySelector('h2').getBoundingClientRect(), member = element.querySelector('label').getBoundingClientRect();
-          return { titleY: title.y + title.height / 2, memberY: member.y + member.height / 2, titleRight: title.right, memberLeft: member.left };
-        });
-        assert.ok(Math.abs(positions.titleY - positions.memberY) < 2);
-        assert.ok(positions.titleRight < positions.memberLeft);
+        await header.locator('label').waitFor();
+        assert.equal(await header.locator('h2, p').count(), 0);
         for (let count = new Date().getUTCMonth(); count > 0; count--) await page.getByRole('button', { name: 'Previous period', exact: true }).filter({ visible: true }).click();
         const chart = page.locator('.fiscus-mobile .fiscus-trend-chart');
         const axis = chart.locator('.fiscus-trend-axis');
@@ -272,7 +266,7 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
         await selected.click(); assert.equal(await selected.getAttribute('aria-pressed'), 'true');
         await selected.click(); assert.equal(await selected.getAttribute('aria-pressed'), 'false');
         await page.getByTitle('Switch to Chinese').filter({ visible: true }).click();
-        await header.getByRole('heading', { name: '财务概览', exact: true }).waitFor();
+        await header.getByLabel('按成员筛选统计').waitFor();
         assert.deepEqual(await axis.locator('button > span:first-child').allTextContents(), ['8月', '9月', '10月', '11月', '12月', '1月']);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
         if (process.env.UI_SCREENSHOT_DIR) await chart.screenshot({ path: `${process.env.UI_SCREENSHOT_DIR}/${engine.name()}-${width}-trend-axis.png` });
@@ -978,6 +972,46 @@ for (const engine of [chromium, ...(process.env.TEST_WEBKIT ? [webkit] : [])]) {
   });
 }
 
+test('chat composer has no voice button and reopening chat starts at the latest message', async t => {
+  const { page: open } = await fixture(t, chromium);
+  const history = [...messages, ...Array.from({ length: 30 }, (_, index) => ({ id: `reopen-${index}`, role: 'assistant', content: `Message ${index}: ` + 'A helpful financial answer. '.repeat(8), timestamp: index + 2 }))];
+  const page = await open(390, 844, { language: 'en', messages: history });
+  const composer = page.locator('.fiscus-mobile .fiscus-composer form');
+  assert.equal(await composer.locator('button[type="button"]').count(), 0);
+  const [form, input] = await Promise.all([composer.boundingBox(), composer.locator('input').boundingBox()]);
+  assert.ok(Math.abs(input.x - form.x) <= 2, `input starts ${input.x - form.x}px from form edge`);
+  const scroll = page.locator('.fiscus-mobile .fiscus-chat-messages');
+  await scroll.evaluate(element => { element.scrollTop = 200; element.dispatchEvent(new Event('scroll')); });
+  await page.getByRole('button', { name: 'Activity', exact: true }).click();
+  await page.evaluate(() => { window.__scrollCalls = []; const original = Element.prototype.scrollIntoView; Element.prototype.scrollIntoView = function(options) { window.__scrollCalls.push(options); return original.call(this, options); }; });
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
+  await page.waitForFunction(() => { const element = document.querySelector('.fiscus-mobile .fiscus-chat-messages'); return element && element.scrollHeight - element.scrollTop - element.clientHeight < 2; });
+  assert.equal(await page.evaluate(() => window.__scrollCalls.some(call => call?.behavior === 'smooth')), false);
+  assert.deepEqual(page.startupErrors, []);
+});
+
+test('statistics member and period controls share a compact usable row', async t => {
+  const { page: open } = await fixture(t, chromium);
+  for (const width of [320, 390]) {
+    const page = await open(width, 844, { language: 'zh' });
+    await page.getByRole('button', {name:'统计', exact:true}).click();
+    const toolbar = page.locator('.fiscus-mobile .fiscus-insight-toolbar');
+    await toolbar.waitFor({ state:'visible' });
+    assert.equal(await toolbar.getByRole('heading').count(), 0);
+    const member = toolbar.locator('label');
+    const period = toolbar.locator('.fiscus-period-control');
+    const [m, p] = await Promise.all([member.boundingBox(), period.boundingBox()]);
+    assert.ok(m.x + m.width <= p.x + 1 && Math.abs(m.y + m.height / 2 - p.y - p.height / 2) < 2, JSON.stringify({m,p}));
+    assert.ok(p.x + p.width <= width);
+    await toolbar.getByRole('button', {name:'周', exact:true}).click();
+    await toolbar.getByRole('button', {name:'上一期', exact:true}).click();
+    await toolbar.getByRole('button', {name:'月', exact:true}).click();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    assert.deepEqual(page.startupErrors, []);
+    await page.close();
+  }
+});
+
 test('mobile records filters collapse and summaries remain compact', async t => {
   const { page: open } = await fixture(t, chromium);
   const page = await open(320, 568, {language:'en'});
@@ -1021,7 +1055,9 @@ test('mobile records filters collapse and summaries remain compact', async t => 
   assert.ok(buttons.every(height=>Math.abs(height/nav.height-0.8)<0.05));
   await page.getByRole('button',{name:'Insights',exact:true}).click();
   const insight = mobile.locator('.fiscus-insight-totals');
-  if (await insight.count()) { assert.ok((await insight.boundingBox()).height < 145); await checkCard('.fiscus-insight-totals', 2); }
+  await insight.waitFor({ state: 'visible' });
+  assert.ok((await insight.boundingBox()).height < 145);
+  await checkCard('.fiscus-insight-totals', 2);
   assert.deepEqual(page.startupErrors,[]);
 });
 

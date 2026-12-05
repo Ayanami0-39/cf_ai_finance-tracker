@@ -127,6 +127,18 @@ function patchJavaScript(name, source) {
       return;
     }
     if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isCallExpression(node)
+        && node.arguments[0]?.getText(parsed) === '"div"' && ts.isObjectLiteralExpression(node.arguments[1])) {
+      const props = node.arguments[1].properties;
+      const className = props.find(prop => prop.name?.getText(parsed) === 'className')?.initializer?.getText(parsed);
+      const children = props.find(prop => prop.name?.getText(parsed) === 'children')?.initializer;
+      if (className === '"flex items-center justify-between mb-4 gap-2"' && ts.isArrayLiteralExpression(children)) {
+        insert(node.getStart(parsed), 'e.jsxs("div",{className:"fiscus-insight-toolbar",children:[');
+        replace(children.elements[0], 'null');
+        skipped.add(children.elements[0].pos);
+      }
+      if (className === '"flex items-center gap-2 bg-card border rounded-xl px-3 py-2.5 mb-4"') insert(node.end, ']})');
+    }
+    if (name.startsWith('StatsSection-') && componentName === 'fs' && ts.isCallExpression(node)
         && node.arguments[1] && ts.isObjectLiteralExpression(node.arguments[1])) {
       const props = node.arguments[1].properties;
       const style = props.find(prop => prop.name?.getText(parsed) === 'className');
@@ -213,9 +225,12 @@ function patchJavaScript(name, source) {
       return;
     }
     if (name.startsWith('index-') && componentName === 'ky' && ts.isCallExpression(node) && node.expression.getText(parsed) === 'T.useEffect' && node.getText(parsed).includes('J!==W.last&&k()')) {
-      replace(node, node.getText(parsed).replace('J!==W.last&&k()', 'J!==W.last&&(!W.last||fiscusFollow.current||l[l.length-1]?.role==="user")&&k()'));
+      replace(node, node.getText(parsed).replace('T.useEffect(', 'T.useLayoutEffect(').replace('J!==W.last&&k()', 'J!==W.last&&(!W.last?(R.current&&(R.current.scrollTop=R.current.scrollHeight)):((fiscusFollow.current||l[l.length-1]?.role==="user")&&k()))'));
       return;
     }
+    if (name.startsWith('index-') && componentName === 'ky' && ts.isCallExpression(node)
+        && node.arguments[0]?.getText(parsed) === 'Ko' && node.arguments[1]?.getText(parsed).includes('onClick:i,')
+        && node.arguments[1]?.getText(parsed).includes('children:v.jsx(l2,')) { replace(node, 'null'); return; }
     if (name.startsWith('index-') && componentName === 'ky' && ts.isConditionalExpression(node) && node.getText(parsed) === 'Z?"smooth":"auto"') {
       replace(node, 'Z&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches?"smooth":"auto"');
       return;

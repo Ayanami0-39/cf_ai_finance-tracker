@@ -194,11 +194,9 @@
     updateConfirmation();
     fitAmounts();
     for (const form of document.querySelectorAll('.fiscus-composer form')) {
-      const voice = form.querySelector('button[type="button"]');
       const send = form.querySelector('button[type="submit"]');
-      for (const [button, label] of [[voice, getLanguage() === 'en' ? 'Start voice entry' : '开始语音记账'], [send, getLanguage() === 'en' ? 'Send message' : '发送消息']]) {
-        if (button && button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
-      }
+      const label = getLanguage() === 'en' ? 'Send message' : '发送消息';
+      if (send && send.getAttribute('aria-label') !== label) send.setAttribute('aria-label', label);
     }
   }
   function scheduleLocalization() {

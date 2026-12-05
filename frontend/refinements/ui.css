@@ -496,6 +496,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
   --ring: 160 43% 24%;
   --fiscus-paper: #fffefa;
   --fiscus-ink: #235746;
+  --fiscus-balance-bg: #ffffff;
   --fiscus-rule: #d7e0da;
   --fiscus-selection: #dcebe3;
   background: hsl(var(--background));
@@ -524,7 +525,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
 .fiscus-activity > :first-child { padding-bottom: 16px; }
 .fiscus-app .fiscus-summary { gap: 8px; }
 .fiscus-app .fiscus-summary > div { border-radius: 14px !important; }
-.fiscus-app .fiscus-summary > div:first-child { background: var(--fiscus-ink); }
+.fiscus-app .fiscus-summary > div:first-child { background: var(--fiscus-balance-bg); }
 .fiscus-app .fiscus-summary > div:not(:first-child) { background: var(--fiscus-paper); }
 .fiscus-search, .fiscus-app .fiscus-new-entry { border-radius: 10px; }
 .fiscus-search { border-color: var(--fiscus-rule); background: var(--fiscus-paper); }
@@ -543,7 +544,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
   grid-column: 1 / -1;
   grid-row: 1;
   min-height: 80px;
-  background: var(--fiscus-ink);
+  background: var(--fiscus-balance-bg);
   border-color: transparent;
   color: white;
 }
@@ -618,7 +619,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
     grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 0;
     padding: 10px 12px;
-    background: var(--fiscus-ink);
+    background: var(--fiscus-balance-bg);
     border-radius: 14px;
     color: white;
   }
@@ -702,16 +703,16 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
     box-shadow: none;
   }
   .fiscus-app .fiscus-summary > div:nth-child(2),
-  .fiscus-app .fiscus-insight-totals > div:nth-child(2) { background: #8b3539; }
+  .fiscus-app .fiscus-insight-totals > div:nth-child(2) { background: #fbe9e8; }
   .fiscus-app .fiscus-summary > div:nth-child(3),
-  .fiscus-app .fiscus-insight-totals > div:nth-child(1) { background: #336c51; }
+  .fiscus-app .fiscus-insight-totals > div:nth-child(1) { background: #e4f3e9; }
   .fiscus-app .fiscus-summary > div:last-child,
   .fiscus-app .fiscus-insight-totals > div:last-child {
     display: flex;
     align-items: flex-end;
     justify-self: stretch;
     text-align: right;
-    background: #315b85;
+    background: #e7f0fb;
   }
   .fiscus-app .fiscus-summary > div:last-child > p,
   .fiscus-app .fiscus-insight-totals > div:last-child > p { width: 100%; text-align: right; }
@@ -769,4 +770,57 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI'
     letter-spacing: -.025em;
     text-align: right;
   }
+}
+
+/* Align the input itself with the composer while keeping text clear of the edge. */
+.fiscus-app .fiscus-composer form { padding-left: 0; }
+.fiscus-app .fiscus-composer input { padding-left: 16px; }
+
+/* White balance cards retain dark, readable labels and amounts. */
+.fiscus-app .fiscus-summary > div:first-child,
+.fiscus-app .fiscus-insight-totals > div:nth-child(3) {
+  color: hsl(var(--foreground));
+  border-color: var(--fiscus-rule);
+}
+.fiscus-app .fiscus-summary > div:first-child :is(p, span, svg),
+.fiscus-app .fiscus-insight-totals > div:nth-child(3) :is(p, span, svg) {
+  color: hsl(var(--foreground));
+}
+@media (max-width: 767px) {
+  .fiscus-app .fiscus-summary,
+  .fiscus-app .fiscus-insight-totals { border: 1px solid var(--fiscus-rule); }
+  .fiscus-app .fiscus-summary > div:first-child,
+  .fiscus-app .fiscus-insight-totals > div:nth-child(3) { border-bottom-color: var(--fiscus-rule); }
+}
+
+@media (max-width: 767px) {
+  .fiscus-app .fiscus-summary > div:not(:first-child),
+  .fiscus-app .fiscus-insight-totals > div:not(:nth-child(3)) {
+    display: grid;
+    grid-template-rows: 16px minmax(19px, auto);
+    align-content: center;
+    justify-items: center;
+    align-items: center;
+    gap: 0;
+  }
+  .fiscus-app .fiscus-summary > div:not(:first-child) :is(p, span, svg),
+  .fiscus-app .fiscus-insight-totals > div:not(:nth-child(3)) :is(p, span, svg) {
+    color: #263b35;
+  }
+}
+
+/* Keep member and period controls together in the statistics toolbar. */
+.fiscus-insight-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; min-width: 0; }
+.fiscus-app .fiscus-insight-toolbar .fiscus-stats-header { display: flex; flex: 0 1 auto; min-width: 0; margin: 0; }
+.fiscus-app .fiscus-insight-toolbar .fiscus-stats-header > label { min-width: 0; }
+.fiscus-app .fiscus-insight-toolbar .fiscus-period-control { flex: 1 1 0; min-width: 0; margin: 0; }
+@media (max-width: 767px) {
+  .fiscus-insight-toolbar { gap: 6px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-stats-filter { padding: 8px 22px 8px 8px; max-width: 105px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-filter-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-period-control { gap: 2px; padding: 3px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-period-control > button { width: 28px; min-height: 40px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-period-control > span { min-width: 0; white-space: nowrap; font-size: 12px; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-period-control > div { margin-left: 0; }
+  .fiscus-app .fiscus-insight-toolbar .fiscus-period-control > div > button { min-height: 40px; padding-inline: 6px; }
 }
